@@ -43,7 +43,7 @@ async fn run(contract: &ComponentContract, path: &str) -> Result<(), Box<dyn Err
         .add_node("echo", contract.id.clone())
         .build()
         .compile(std::slice::from_ref(contract))
-        .map_err(|e| format!("{e:?}"))?;
+        .map_err(|e| e.to_string())?;
     let mut rt = RuntimeGraph::load_prepared(
         compiled,
         &[prepared],
