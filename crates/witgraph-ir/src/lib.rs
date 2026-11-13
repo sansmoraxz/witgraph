@@ -13,6 +13,7 @@ pub mod diagnostics;
 pub mod graph;
 pub mod id;
 pub mod interface;
+pub mod node;
 pub mod partition;
 pub mod port;
 mod topo;
@@ -32,6 +33,7 @@ pub use id::{
     ComponentName, ConnectionId, ContractId, LinkId, NodeId, ParseRefError, PortName, PortRef,
     ResourceId, WitRef, WorldRef,
 };
+pub use node::NodeDescription;
 pub use port::{Carried, HandleType, NodeShape, PortDef, PortDirection, PortKind, PortType};
 pub use wasm_wave;
 pub use wasm_wave::value::Type;

@@ -25,7 +25,7 @@ import {
   type WitgraphInspector,
   type WitgraphTimeline,
 } from 'witgraph-editor';
-import type { Capability, ComponentSource } from 'witgraph-loader';
+import { type Capability, type ComponentSource, nodeDescription } from 'witgraph-loader';
 import { type Cnn, cpu } from './accel/cnn.ts';
 import { webgpu } from './accel/webgpu.ts';
 import { webnn } from './accel/webnn.ts';
@@ -504,7 +504,7 @@ function capabilities(node: string, capability: Capability): object | undefined 
 
 // -- Load and display ---------------------------------------------------------
 
-/** A guest's node manifest and WIT, beside its bytes. */
+/** A guest's description (from its node manifest) and WIT, beside its bytes. */
 async function fetchGuest(name: string): Promise<ComponentSource> {
   const fetched = async (file: string) => {
     const url = new URL(/* @vite-ignore */ `../components/${file}`, import.meta.url);
@@ -514,10 +514,10 @@ async function fetchGuest(name: string): Promise<ComponentSource> {
     }
     return resp;
   };
-  const manifest = await (await fetched(`${name}.node.json`)).json();
+  const description = nodeDescription(await (await fetched(`${name}.node.json`)).json());
   const wit = new Uint8Array(await (await fetched(`${name}.wit.wasm`)).arrayBuffer());
   const bytes = new Uint8Array(await (await fetched(`${name}.wasm`)).arrayBuffer());
-  return { name, manifest, wit, bytes };
+  return { name, description, wit, bytes };
 }
 
 /** The demo the page's `?graph=` names, the port kinds one by default. */

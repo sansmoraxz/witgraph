@@ -9,7 +9,7 @@ import { readdir, readFile, stat } from 'node:fs/promises';
 import { afterEach, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { monotonicClock } from '@bytecodealliance/preview3-shim/clocks';
-import type { Capability, ComponentSource } from 'witgraph-loader';
+import { type Capability, type ComponentSource, nodeDescription } from 'witgraph-loader';
 import { EditorController } from '../src/controller/editor-controller.ts';
 import type { EditorLoadOptions, GraphJson } from '../src/controller/types.ts';
 import { registerViewer } from '../src/viewers/registry.ts';
@@ -70,7 +70,9 @@ async function guestSource(guest: string): Promise<ComponentSource> {
   const read = async (name: string) => new Uint8Array(await readFile(new URL(name, guests)));
   return {
     name: guest,
-    manifest: JSON.parse(await readFile(new URL(`${guest}.node.json`, guests), 'utf8')),
+    description: nodeDescription(
+      JSON.parse(await readFile(new URL(`${guest}.node.json`, guests), 'utf8')),
+    ),
     wit: await read(`${guest}.wit.wasm`),
     bytes: await read(`${guest}.wasm`),
   };
