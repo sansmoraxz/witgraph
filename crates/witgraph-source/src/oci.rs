@@ -34,6 +34,10 @@ use witgraph_ir::NodeDescription;
 use crate::files::{Capped, read};
 use crate::{Digest, Location, Node, Profile, Resolver, SourceError};
 
+/// The prefix of every annotation witgraph writes: what a node is. A pusher's
+/// own annotations ([`Resolver::push_annotated`]) may not take it.
+pub const WITGRAPH_ANNOTATIONS: &str = "io.github.sansmoraxz.witgraph.";
+
 /// The annotation on a node's index holding its description, as JSON: what
 /// makes an index a node.
 pub const NODE_ANNOTATION: &str = "io.github.sansmoraxz.witgraph.node";

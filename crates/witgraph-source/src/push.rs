@@ -11,7 +11,7 @@ use witgraph_ir::ComponentName;
 use crate::oci::{
     Descriptor, IMAGE_INDEX, IMAGE_MANIFEST, ImageIndex, ImageManifest, NODE_ANNOTATION,
     PROFILE_ANNOTATION, ROLE_ANNOTATION, ROLE_BUILD, ROLE_WIT, Repository, WASM_CONFIG_MEDIA_TYPE,
-    WASM_LAYER_MEDIA_TYPE,
+    WASM_LAYER_MEDIA_TYPE, WITGRAPH_ANNOTATIONS,
 };
 use crate::{Digest, Location, Node, Profile, Resolver, SourceError};
 
@@ -44,6 +44,30 @@ impl Resolver {
     /// It is checked first as a resolve checks it: every build targets every
     /// world it lists.
     pub async fn push(&self, manifest: &Path, target: &str) -> Result<Pushed, SourceError> {
+        self.push_annotated(manifest, target, &BTreeMap::new())
+            .await
+    }
+
+    /// [`push`](Self::push), with `annotations` on the node's index beside
+    /// its description: where it was built from, say, as the OCI spec's
+    /// `org.opencontainers.image.source` and `.revision`. Keys under
+    /// witgraph's own prefix ([`WITGRAPH_ANNOTATIONS`]) are refused: they
+    /// say what the node is.
+    pub async fn push_annotated(
+        &self,
+        manifest: &Path,
+        target: &str,
+        annotations: &BTreeMap<String, String>,
+    ) -> Result<Pushed, SourceError> {
+        if let Some(key) = annotations
+            .keys()
+            .find(|key| key.starts_with(WITGRAPH_ANNOTATIONS))
+        {
+            return Err(SourceError::Push {
+                reference: target.to_string(),
+                message: format!("annotation `{key}` is witgraph's own"),
+            });
+        }
         let Ok(Location::Oci(reference)) = target.parse::<Location>() else {
             return Err(SourceError::Reference {
                 reference: target.to_string(),
@@ -122,13 +146,17 @@ impl Resolver {
             schema_version: 2,
             media_type: Some(IMAGE_INDEX.into()),
             manifests: entries,
-            annotations: BTreeMap::from([(
-                NODE_ANNOTATION.to_string(),
-                serde_json::to_string(&description).map_err(|e| SourceError::Push {
-                    reference: repository.reference.clone(),
-                    message: e.to_string(),
-                })?,
-            )]),
+            annotations: annotations
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .chain([(
+                    NODE_ANNOTATION.to_string(),
+                    serde_json::to_string(&description).map_err(|e| SourceError::Push {
+                        reference: repository.reference.clone(),
+                        message: e.to_string(),
+                    })?,
+                )])
+                .collect(),
         };
         let (digest, _) = self
             .push_manifest(&repository, &index, IMAGE_INDEX, Some(&repository.parsed))

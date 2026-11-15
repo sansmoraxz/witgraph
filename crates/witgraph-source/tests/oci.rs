@@ -78,6 +78,71 @@ async fn a_pushed_node_is_an_index_of_standard_wasm_artifacts() {
 }
 
 #[tokio::test]
+async fn a_pushers_annotations_are_on_the_index_beside_its_description() {
+    let (host, registry) = Registry::serve().await;
+    let dir = project_with_profiles("annotated-push");
+    let annotations = BTreeMap::from([
+        (
+            "org.opencontainers.image.revision".to_string(),
+            "0123abc".to_string(),
+        ),
+        (
+            "org.opencontainers.image.source".to_string(),
+            "https://example.com/nodes".to_string(),
+        ),
+    ]);
+    let pushed = resolver(&host)
+        .base(&dir)
+        .push_annotated(
+            Path::new("echo.node.json"),
+            &format!("oci://{host}/test/echo:1.0"),
+            &annotations,
+        )
+        .await
+        .unwrap();
+    let node = registry.manifest(&format!("test/echo:{}", pushed.digest));
+    assert_eq!(
+        node["annotations"]["org.opencontainers.image.revision"],
+        "0123abc"
+    );
+    assert_eq!(
+        node["annotations"]["org.opencontainers.image.source"],
+        "https://example.com/nodes"
+    );
+    assert!(
+        node["annotations"][NODE_ANNOTATION].is_string(),
+        "still a node"
+    );
+    let pulled = resolver(&host)
+        .component(&echo(), &format!("oci://{host}/test/echo:1.0"))
+        .await
+        .unwrap();
+    assert_eq!(pulled.artifact, Some(pushed.digest));
+
+    // What witgraph says of a node is its own to say.
+    let (host, registry) = Registry::serve().await;
+    let dir = project_with_profiles("reserved-annotation-push");
+    let err = resolver(&host)
+        .base(&dir)
+        .push_annotated(
+            Path::new("echo.node.json"),
+            &format!("oci://{host}/test/echo:1.0"),
+            &BTreeMap::from([(NODE_ANNOTATION.to_string(), "{}".to_string())]),
+        )
+        .await
+        .err();
+    assert!(
+        matches!(&err, Some(SourceError::Push { message, .. }) if message.contains("witgraph's own")),
+        "{err:?}"
+    );
+    assert_eq!(
+        registry.requests.load(Ordering::SeqCst),
+        0,
+        "nothing was pushed"
+    );
+}
+
+#[tokio::test]
 async fn a_node_is_pulled_with_the_build_of_its_profile() {
     let (host, _registry, digest) = echo_registry(true).await;
     let location = format!("oci://{host}/test/echo:1.0");
