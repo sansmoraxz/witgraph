@@ -144,6 +144,17 @@ fn is_fatal(error: &JsValue) -> bool {
     Reflect::get(error, &JsValue::from_str("witgraphFatal")).is_ok_and(|mark| mark.is_truthy())
 }
 
+/// The node named by `witgraphNode` on `error` (when a spawned background task
+/// in another node of the island faulted), or `fallback`.
+fn fault_node(error: &JsValue, fallback: &NodeId) -> NodeId {
+    Reflect::get(error, &JsValue::from_str("witgraphNode"))
+        .ok()
+        .and_then(|value| value.as_string())
+        .filter(|name| !name.is_empty())
+        .map(NodeId::new)
+        .unwrap_or_else(|| fallback.clone())
+}
+
 /// Awaits `value` if it is a promise.
 async fn settle(value: JsValue) -> Result<JsValue, JsValue> {
     match value.dyn_into::<Promise>() {
@@ -207,7 +218,7 @@ impl NodeCaller<WebValue> for Members<'_> {
         let result = result.map_err(|error| CallError {
             message: thrown(&error),
             fatal: is_fatal(&error),
-            node: Some(node.clone()),
+            node: Some(fault_node(&error, node)),
         })?;
         let mut outputs = Vec::new();
         for port in self.shared.outputs.get(node).into_iter().flatten() {
