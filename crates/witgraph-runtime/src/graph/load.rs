@@ -248,7 +248,7 @@ fn check_shared<H: Host>(host: &H, compiled: &CompiledGraph) -> Result<(), LoadE
             continue;
         };
         for port in contract.inputs.iter().chain(&contract.outputs) {
-            let Some(handle) = &port.handle else {
+            let Some(handle) = port.handle_type() else {
                 continue;
             };
             if !host.shares(&node.id, handle) {
@@ -607,11 +607,8 @@ fn cells(
         return vec![(0..members.len()).collect()];
     }
     let pumped = |port: &PortDef| {
-        port.kind == PortKind::Stream
-            && port
-                .ty
-                .as_ref()
-                .is_some_and(|ty| crate::pump::can_pump(ty.kind()))
+        port.kind() == PortKind::Stream
+            && port.ty().is_some_and(|ty| crate::pump::can_pump(ty.kind()))
     };
     let position: HashMap<&NodeId, usize> =
         members.iter().enumerate().map(|(i, n)| (n, i)).collect();
@@ -622,7 +619,7 @@ fn cells(
         else {
             continue;
         };
-        if conn.feedback || resolved.from.kind == PortKind::Value || pumped(resolved.from) {
+        if conn.feedback || resolved.from.kind() == PortKind::Value || pumped(resolved.from) {
             continue;
         }
         stores.union(from, to);
@@ -652,12 +649,12 @@ fn port_types(
     let value_port = |ports: &[PortDef], name: &str| {
         ports
             .iter()
-            .find(|p| p.name.as_str() == name && p.kind == PortKind::Value)
+            .find(|p| p.name.as_str() == name && p.kind() == PortKind::Value)
             .cloned()
     };
     for (name, ty) in signature.inputs.iter().flatten() {
         if let Some(port) = value_port(&contract.inputs, name) {
-            let payload = match (port.optional, ty) {
+            let payload = match (port.is_optional(), ty) {
                 (true, Type::Option(option)) => option.ty(),
                 _ => ty.clone(),
             };

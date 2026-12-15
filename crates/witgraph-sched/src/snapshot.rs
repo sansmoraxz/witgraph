@@ -418,7 +418,7 @@ impl<M: RuntimeMode, X: Executor> Scheduler<M, X> {
                 };
                 ports
                     .iter()
-                    .any(|p| p.name == port.port && p.kind == PortKind::Handle)
+                    .any(|p| p.name == port.port && p.kind() == PortKind::Handle)
             })
     }
 

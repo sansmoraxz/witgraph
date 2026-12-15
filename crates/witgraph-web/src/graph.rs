@@ -369,21 +369,21 @@ impl WebGraph {
                     .contract_for(node)
                     .ok_or_else(|| error(format!("unknown node `{node}`")))?;
                 for port in &contract.inputs {
-                    if let (PortKind::Value, Some(ty)) = (port.kind, &port.ty) {
+                    if let (PortKind::Value, Some(ty)) = (port.kind(), port.ty()) {
                         let port = PortRef::new(node.clone(), port.name.clone());
                         shared.input_types.insert(port, ty.clone());
                     }
                 }
                 let mut outputs = Vec::new();
                 for port in &contract.outputs {
-                    if let (PortKind::Value, Some(ty)) = (port.kind, &port.ty) {
+                    if let (PortKind::Value, Some(ty)) = (port.kind(), port.ty()) {
                         let port = PortRef::new(node.clone(), port.name.clone());
                         shared.output_types.insert(port, ty.clone());
                     }
                     outputs.push(OutputPort {
                         name: port.name.to_string(),
-                        kind: port.kind,
-                        ty: port.ty.clone(),
+                        kind: port.kind(),
+                        ty: port.ty().cloned(),
                     });
                 }
                 shared.outputs.insert(node.clone(), outputs);

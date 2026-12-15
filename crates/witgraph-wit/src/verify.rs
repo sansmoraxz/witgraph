@@ -208,8 +208,8 @@ fn port_difference(expected: &[PortDef], found: &[PortDef]) -> Option<String> {
     };
     let (expected, found) = (by_name(expected), by_name(found));
     let describe = |p: &PortDef| {
-        let optional = if p.optional { "optional " } else { "" };
-        format!("{optional}{} of {}", p.kind, p.type_display())
+        let optional = if p.is_optional() { "optional " } else { "" };
+        format!("{optional}{} of {}", p.kind(), p.type_display())
     };
     let names: BTreeSet<&String> = expected.keys().chain(found.keys()).collect();
     names
@@ -217,16 +217,11 @@ fn port_difference(expected: &[PortDef], found: &[PortDef]) -> Option<String> {
         .find_map(|name| match (expected.get(name), found.get(name)) {
             (Some(_), None) => Some(format!("port `{name}` is missing from the bytes")),
             (None, Some(_)) => Some(format!("port `{name}` is not in the contract")),
-            (Some(e), Some(f))
-                if (e.kind, e.optional, &e.ty, &e.handle)
-                    != (f.kind, f.optional, &f.ty, &f.handle) =>
-            {
-                Some(format!(
-                    "port `{name}` is a {} in the contract but a {} in the bytes",
-                    describe(e),
-                    describe(f)
-                ))
-            }
+            (Some(e), Some(f)) if e.port_type != f.port_type => Some(format!(
+                "port `{name}` is a {} in the contract but a {} in the bytes",
+                describe(e),
+                describe(f)
+            )),
             _ => None,
         })
 }

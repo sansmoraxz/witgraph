@@ -353,7 +353,9 @@ impl<M: RuntimeMode, X: Executor> Scheduler<M, X> {
                 PortDirection::Input => &contract.inputs,
                 PortDirection::Output => &contract.outputs,
             };
-            ports.iter().any(|p| &p.name == port && p.kind.is_latched())
+            ports
+                .iter()
+                .any(|p| &p.name == port && p.kind().is_latched())
         });
         if !latched {
             return Err(RuntimeError::NotAValuePort {

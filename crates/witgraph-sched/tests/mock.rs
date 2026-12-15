@@ -11,8 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use futures::FutureExt;
 use futures::executor::block_on;
 use witgraph_ir::{
-    ComponentContract, ComponentRef, Graph, NodeId, PortDef, PortDirection, PortKind, PortName,
-    PortRef, Type,
+    ComponentContract, ComponentRef, Graph, NodeId, PortDef, PortDirection, PortName, PortRef, Type,
 };
 use witgraph_sched::{
     Executor, Generation, GenerationFuture, IslandEventKind, NodeCaller, NodeFault, NodePhase,
@@ -126,8 +125,8 @@ fn contract(world: &str) -> ComponentContract {
             content_hash: Some("aa".into()),
             ..format!("mock:nodes/{world}@0.1.0").parse().unwrap()
         },
-        inputs: vec![PortDef::new("in", PortKind::Value, Type::U32).optional()],
-        outputs: vec![PortDef::new("out", PortKind::Value, Type::U32)],
+        inputs: vec![PortDef::value("in", Type::U32).optional()],
+        outputs: vec![PortDef::value("out", Type::U32)],
         capabilities: vec![],
         docs: None,
     }

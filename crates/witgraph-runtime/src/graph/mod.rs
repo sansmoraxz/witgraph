@@ -239,7 +239,7 @@ impl<M: RuntimeMode, H: Host> RuntimeGraph<M, H> {
             contract
                 .outputs
                 .iter()
-                .any(|p| &p.name == port && p.kind == witgraph_ir::PortKind::Handle)
+                .any(|p| &p.name == port && p.kind() == witgraph_ir::PortKind::Handle)
         })
     }
 

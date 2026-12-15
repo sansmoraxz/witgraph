@@ -233,8 +233,8 @@ pub(crate) fn plan_island(
                     Some(InputField {
                         name: port.name.clone(),
                         port: PortRef::new(node.clone(), port.name.clone()),
-                        kind: port.kind,
-                        optional: port.optional,
+                        kind: port.kind(),
+                        optional: port.is_optional(),
                         source: if producer.is_some() {
                             InputSource::Member
                         } else {
@@ -272,7 +272,7 @@ pub(crate) fn plan_island(
                 (
                     port.name.clone(),
                     OutputField {
-                        kind: port.kind,
+                        kind: port.kind(),
                         consumers,
                     },
                 )
