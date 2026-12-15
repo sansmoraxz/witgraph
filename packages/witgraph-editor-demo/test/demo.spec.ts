@@ -405,11 +405,15 @@ test.describe('WIT Graph Editor Demo', () => {
     const inspector = page.locator('witgraph-inspector');
     const canvas = page.locator('witgraph-canvas');
     await canvas.evaluate((el: WitgraphCanvas) => el.controller?.selectEdge('stream'));
-    await expect(inspector).toContainText('carries a stream port');
+    await expect(inspector).toContainText('A stream connection cannot be feedback.');
     await expect(inspector.locator('.toggle-track')).toHaveCount(0);
 
     await canvas.evaluate((el: WitgraphCanvas) => el.controller?.selectEdge('a-to-b'));
     await expect(inspector.locator('.toggle-track')).toHaveCount(1);
+
+    // Nothing on a connected stream input should read like an error.
+    await canvas.evaluate((el: WitgraphCanvas) => el.controller?.select('consumer'));
+    await expect(inspector).not.toContainText('feedback connection');
   });
 
   test('the inspector describes the selected node by its component', async ({ page }) => {
