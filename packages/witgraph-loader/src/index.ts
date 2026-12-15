@@ -316,6 +316,8 @@ export class Session {
    * reported to the console as the session loads.
    */
   readonly warnings: readonly string[];
+  /** What compiling warned of the graph: it runs, but look at these. */
+  readonly diagnostics: readonly Diagnostic[];
   #options: SessionOptions;
   #components: Map<string, NodeComponent>;
   #instances = new Map<string, Record<string, any>>();
@@ -350,6 +352,7 @@ export class Session {
       [...components.keys()].map((node) => [node, graph.contract(node) as Contract]),
     );
     this.warnings = graph.warnings() as string[];
+    this.diagnostics = graph.diagnostics() as Diagnostic[];
     for (const warning of this.warnings) console.warn(`witgraph: ${warning}`);
   }
 

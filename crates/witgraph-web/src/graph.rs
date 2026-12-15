@@ -17,7 +17,7 @@ use witgraph_sched::{
     NodeFault, RunShape, RuntimeError, Scheduler, Snapshot, TickResult, TraceEvent,
 };
 
-use crate::diagnostics::{compile_error, component_entry};
+use crate::diagnostics::{compile_error, component_entry, diagnostic_array};
 use crate::executor::{Callbacks, Js, OutputPort, Shared};
 use crate::link::{self, Composed};
 use crate::live::{Live, LiveMode, LiveState};
@@ -755,6 +755,12 @@ impl WebGraph {
             .contract_for(&node.into())
             .ok_or_else(|| error(format!("unknown node `{node}`")))?;
         describe(&witgraph_wit::metadata::ComponentMeta::of(contract))
+    }
+
+    /// What compiling warned of the graph, which did not stop the load: as
+    /// [`GraphChecker`](crate::GraphChecker) says it.
+    pub fn diagnostics(&self) -> Result<Array, JsError> {
+        Ok(diagnostic_array(self.idle()?.compiled().warnings().iter()))
     }
 
     /// What was wrong with the components but did not stop the load, one
