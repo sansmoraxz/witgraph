@@ -187,9 +187,24 @@ stopped island is rebuilt the next time its input changes or you call `rerun`.
 
 `RuntimeConfig` sets limits for each island, including a fuel budget per `run`,
 a memory cap, and a bound on how much work one tick may do. The defaults are
-generous. Nodes can also claim a fraction of a named resource, and the
-scheduler won't run islands together if their claims add up to more than the
-resource has.
+generous. Nodes can also claim an amount of a named resource. An island holds
+its nodes' claims while its generation runs, and the scheduler won't start what
+doesn't fit, so a resource's capacity is how much can be held at once. It is 1
+unless the graph declares otherwise:
+
+```json
+{
+  "resources": { "gpu": { "capacity": 2 } },
+  "nodes": [
+    { "id": "edges", "component": { "...": "..." }, "resources": { "gpu": { "amount": 1 } } }
+  ]
+}
+```
+
+`GraphBuilder::set_capacity` and `set_resource` say the same. Claims decide what
+runs at the same time and nothing else: names mean nothing to witgraph, and a
+node can use more of the real thing than it claims. Compiling rejects a node or
+island claiming more than all of a resource.
 
 ## Snapshots
 

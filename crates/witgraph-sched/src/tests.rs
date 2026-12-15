@@ -415,3 +415,58 @@ fn snapshots_leave_handles_out_and_rerun_their_producers() {
     );
     assert_eq!(out(&restored, "b"), Some(5));
 }
+
+#[test]
+fn a_capacity_lets_a_node_start_beside_another() {
+    let load_pair = |capacity: Option<f64>| {
+        let contract = adder();
+        let claim = || witgraph_ir::ResourceClaim::new(0.6).unwrap();
+        let mut builder = Graph::builder("t")
+            .add_component(&contract)
+            .add_node("a", contract.id.clone())
+            .add_node("b", contract.id.clone())
+            .set_resource("a", "gpu", claim())
+            .unwrap()
+            .set_resource("b", "gpu", claim())
+            .unwrap();
+        if let Some(capacity) = capacity {
+            builder = builder.set_capacity("gpu", witgraph_ir::Capacity::new(capacity).unwrap());
+        }
+        let compiled = builder
+            .build()
+            .compile(std::slice::from_ref(&contract))
+            .unwrap();
+        let mut ports = HashSet::new();
+        for node in ["a", "b"] {
+            for input in ["in", "add"] {
+                ports.insert((PortRef::new(node, input), PortDirection::Input));
+            }
+            ports.insert((PortRef::new(node, "out"), PortDirection::Output));
+        }
+        let shape = RunShape {
+            inputs: Some(vec!["in".into(), "add".into()]),
+            has_result: true,
+        };
+        let islands = compiled
+            .islands()
+            .iter()
+            .map(|members| ((), vec![shape.clone(); members.len()]))
+            .collect();
+        let executor = Adders {
+            held: Some("a".into()),
+            fail_rebuilds: Arc::new(AtomicBool::new(false)),
+            ports,
+        };
+        Scheduler::new(compiled, Perf, executor, islands, 100).unwrap()
+    };
+
+    // At the default capacity of 1.0, `a` holding 0.6 keeps `b` from starting.
+    let mut default = load_pair(None);
+    assert!(default.tick().now_or_never().is_none());
+    assert_eq!(out(&default, "b"), None);
+
+    // With capacity 1.2, `b` starts and finishes while `a` is still running.
+    let mut roomy = load_pair(Some(1.2));
+    assert!(roomy.tick().now_or_never().is_none());
+    assert_eq!(out(&roomy, "b"), Some(1));
+}

@@ -3192,6 +3192,36 @@ async fn compatible_claims_run_together() {
 }
 
 #[tokio::test]
+async fn a_capacity_lets_claimants_run_together() {
+    let kit = Kit::new(&[ECHO]);
+    let echo = kit.get(ECHO);
+    let graph = kit
+        .builder("resources")
+        .add_node("a", echo.clone())
+        .add_node("b", echo)
+        .set_capacity("gpu", witgraph_ir::Capacity::new(2.0).unwrap())
+        .set_resource("a", "gpu", ResourceClaim::new(1.0).unwrap())
+        .unwrap()
+        .set_resource("b", "gpu", ResourceClaim::new(1.0).unwrap())
+        .unwrap()
+        .build();
+    let mut rt = kit
+        .load(graph, RuntimeConfig::default(), Trace::new())
+        .await;
+    inject(&mut rt, "a", "in", Val::Float64(1.0));
+    inject(&mut rt, "b", "in", Val::Float64(2.0));
+    settle(&mut rt).await;
+    let (ia, ib) = (
+        rt.compiled().island_of(&id("a")).unwrap(),
+        rt.compiled().island_of(&id("b")).unwrap(),
+    );
+    assert!(
+        overlapped(&rt.mode().trace(), ia, ib),
+        "1.0 + 1.0 fits in 2.0"
+    );
+}
+
+#[tokio::test]
 async fn an_island_over_committing_a_resource_is_rejected() {
     let kit = Kit::new(&[STREAM_PRODUCER, STREAM_CONSUMER]);
     let mut graph = pipeline(&kit);

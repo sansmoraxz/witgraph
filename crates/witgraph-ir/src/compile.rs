@@ -1154,7 +1154,7 @@ fn check_async_fan_out(
 /// members' claims on one resource sum to more than all of it could never
 /// start.
 fn check_island_claims(graph: &Graph, islands: &Islands, diagnostics: &mut Diagnostics) {
-    // Tolerates float rounding in sums of fractions such as 0.1 + 0.2.
+    // Tolerates float rounding in sums of claims such as 0.1 + 0.2.
     const EPSILON: f64 = 1e-9;
     let mut nodes: HashMap<&NodeId, &Node> = HashMap::new();
     for node in &graph.nodes {
@@ -1164,14 +1164,24 @@ fn check_island_claims(graph: &Graph, islands: &Islands, diagnostics: &mut Diagn
         let mut claims: BTreeMap<&ResourceId, f64> = BTreeMap::new();
         for node in members.iter().filter_map(|m| nodes.get(m)) {
             for (resource, claim) in &node.resources {
-                *claims.entry(resource).or_insert(0.0) += claim.fraction.get();
+                *claims.entry(resource).or_insert(0.0) += claim.amount.get();
             }
         }
-        for (resource, _) in claims.into_iter().filter(|(_, sum)| *sum > 1.0 + EPSILON) {
-            diagnostics.push(Diagnostic::IslandOverclaims {
-                nodes: members.clone(),
-                resource: resource.clone(),
-            });
+        for (resource, _) in claims
+            .into_iter()
+            .filter(|(resource, sum)| *sum > graph.capacity_of(resource) + EPSILON)
+        {
+            if let [node] = members.as_slice() {
+                diagnostics.push(Diagnostic::NodeOverclaims {
+                    node: node.clone(),
+                    resource: resource.clone(),
+                });
+            } else {
+                diagnostics.push(Diagnostic::IslandOverclaims {
+                    nodes: members.clone(),
+                    resource: resource.clone(),
+                });
+            }
         }
     }
 }
@@ -1449,7 +1459,7 @@ mod tests {
     use super::*;
     use crate::Type;
     use crate::component::Capability;
-    use crate::graph::{GraphBuilder, ResourceClaim};
+    use crate::graph::{Capacity, GraphBuilder, ResourceClaim};
     use crate::id::ComponentRef;
     use crate::port::PortKind;
 
@@ -1498,6 +1508,13 @@ mod tests {
             self.builder = self
                 .builder
                 .link(id, node, import, cref("provider"), "demo:caps/clock");
+            self
+        }
+
+        fn set_capacity(mut self, resource: &str, capacity: f64) -> Self {
+            self.builder = self
+                .builder
+                .set_capacity(resource, Capacity::new(capacity).unwrap());
             self
         }
 
@@ -3210,6 +3227,78 @@ mod tests {
     }
 
     #[test]
+    fn an_island_can_claim_up_to_a_capacity() {
+        let producer = contract("producer", vec![], vec![port("out", PortKind::Stream)], &[]);
+        let consumer = contract("consumer", vec![port("in", PortKind::Stream)], vec![], &[]);
+        let claim = |amount| ResourceClaim::new(amount).unwrap();
+        let graph = |capacity: f64| {
+            builder("t")
+                .add_component(producer.clone())
+                .add_component(consumer.clone())
+                .add_component(source())
+                .add_node("p", cref("producer"))
+                .add_node("c", cref("consumer"))
+                .add_node("u", cref("source"))
+                .connect("st", PortRef::new("p", "out"), PortRef::new("c", "in"))
+                .set_resource("p", "gpu", claim(0.6))
+                .unwrap()
+                .set_resource("c", "gpu", claim(0.6))
+                .unwrap()
+                .set_resource("u", "gpu", claim(0.6))
+                .unwrap()
+                .set_capacity("gpu", capacity)
+                .build()
+        };
+        assert!(graph(1.2).compile().is_ok(), "they take turns");
+        assert_eq!(
+            diags(graph(0.5).compile()),
+            vec![
+                Diagnostic::IslandOverclaims {
+                    nodes: vec!["p".into(), "c".into()],
+                    resource: "gpu".into(),
+                },
+                Diagnostic::NodeOverclaims {
+                    node: "u".into(),
+                    resource: "gpu".into(),
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn a_node_cannot_claim_more_than_a_resource_has() {
+        let graph = |capacity: f64, amount: f64| {
+            builder("t")
+                .add_component(contract("n", vec![], vec![port("o", PortKind::Value)], &[]))
+                .add_node("a", cref("n"))
+                .set_resource("a", "gpu", ResourceClaim::new(amount).unwrap())
+                .unwrap()
+                .set_capacity("gpu", capacity)
+                .build()
+        };
+        let diagnostics = diags(graph(0.5, 0.8).compile());
+        assert_eq!(
+            diagnostics,
+            vec![Diagnostic::NodeOverclaims {
+                node: "a".into(),
+                resource: "gpu".into(),
+            }],
+        );
+        assert_eq!(diagnostics[0].location(), crate::Location::Node("a".into()));
+        assert!(graph(0.8, 0.8).compile().is_ok());
+        assert!(graph(2.0, 2.0).compile().is_ok(), "both of two");
+    }
+
+    #[test]
+    fn a_capacity_is_positive_and_finite() {
+        assert!(Capacity::new(2.0).is_ok());
+        assert_eq!(Capacity::default().get(), 1.0);
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(Capacity::new(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn a_value_port_needs_a_payload_type() {
         let untyped = contract(
             "untyped",
@@ -3716,21 +3805,21 @@ mod tests {
 
     #[test]
     fn resource_budget_valid() {
-        use crate::graph::Fraction;
-        assert!(Fraction::new(0.5).is_ok());
-        assert!(Fraction::new(1.0).is_ok());
-        assert!(Fraction::new(0.001).is_ok());
+        use crate::graph::Amount;
+        assert!(Amount::new(0.5).is_ok());
+        assert!(Amount::new(1.0).is_ok());
+        assert!(Amount::new(0.001).is_ok());
+        assert!(Amount::new(1.5).is_ok(), "of a resource with that much");
     }
 
     #[test]
-    fn resource_budget_invalid_rejected_by_fraction() {
-        use crate::graph::Fraction;
-        assert!(Fraction::new(0.0).is_err());
-        assert!(Fraction::new(-0.1).is_err());
-        assert!(Fraction::new(1.5).is_err());
-        assert!(Fraction::new(f64::NAN).is_err());
-        assert!(Fraction::new(f64::INFINITY).is_err());
-        assert!(Fraction::new(f64::NEG_INFINITY).is_err());
+    fn resource_budget_invalid_rejected_by_amount() {
+        use crate::graph::Amount;
+        assert!(Amount::new(0.0).is_err());
+        assert!(Amount::new(-0.1).is_err());
+        assert!(Amount::new(f64::NAN).is_err());
+        assert!(Amount::new(f64::INFINITY).is_err());
+        assert!(Amount::new(f64::NEG_INFINITY).is_err());
     }
 
     #[test]

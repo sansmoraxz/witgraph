@@ -665,28 +665,41 @@ pub fn check_resources(compiled: &CompiledGraph) -> Result<(), RuntimeError> {
     register_resources(compiled).map(|_| ())
 }
 
-/// Every island's summed resource claims. Compilation already rejects an
-/// island whose own claims on a resource exceed all of it
-/// (`Diagnostic::IslandOverclaims`); one could never start, so it stays an
-/// error here ([`RuntimeError::InvalidConfig`]).
+/// Every island's summed resource claims. Compilation already rejects a
+/// node or island whose own claims on a resource exceed all of it
+/// (`Diagnostic::NodeOverclaims` / `Diagnostic::IslandOverclaims`); one
+/// could never start, so it stays an error here
+/// ([`RuntimeError::InvalidConfig`]).
 fn register_resources(compiled: &CompiledGraph) -> Result<ResourcePool, RuntimeError> {
-    let mut resources = ResourcePool::default();
+    let graph = compiled.graph();
+    let mut resources = ResourcePool::with_capacities(
+        graph
+            .resources
+            .iter()
+            .map(|(resource, declared)| (resource.clone(), declared.capacity.get()))
+            .collect(),
+    );
     let nodes: HashMap<&NodeId, &witgraph_ir::Node> =
-        compiled.graph().nodes.iter().map(|n| (&n.id, n)).collect();
+        graph.nodes.iter().map(|n| (&n.id, n)).collect();
     for (index, members) in compiled.islands().iter().enumerate() {
         let mut claims: BTreeMap<ResourceId, f64> = BTreeMap::new();
         for node in members.iter().filter_map(|m| nodes.get(m)) {
             for (resource, claim) in &node.resources {
-                *claims.entry(resource.clone()).or_insert(0.0) += claim.fraction.get();
+                *claims.entry(resource.clone()).or_insert(0.0) += claim.amount.get();
             }
         }
         resources
             .register(index, claims)
             .map_err(|resource| RuntimeError::InvalidConfig {
-                message: format!(
-                    "the island of `{}` claims more than all of resource `{resource}`",
-                    members.first().map_or("?", |n| n.as_str())
-                ),
+                message: match members.as_slice() {
+                    [node] => {
+                        format!("node `{node}` claims more than all of resource `{resource}`")
+                    }
+                    _ => format!(
+                        "the island of `{}` claims more than all of resource `{resource}`",
+                        members.first().map_or("?", |n| n.as_str())
+                    ),
+                },
             })?;
     }
     Ok(resources)
