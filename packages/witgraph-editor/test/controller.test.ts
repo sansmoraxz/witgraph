@@ -722,3 +722,65 @@ test('a future of a handle is kept and released like a stream item', async () =>
   assert.equal(typeof view.latest, 'string', 'its component names no viewer: described');
   assert.equal(tensors.live.size, 0);
 });
+
+async function until(predicate: () => boolean, ms = 10_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!predicate() && Date.now() < deadline) await pause(10);
+  assert.ok(predicate(), 'condition was not met in time');
+}
+
+test('claims and capacities reach the graph, and can be undone', async () => {
+  const controller = await loadController(
+    [
+      ['a', 'relay'],
+      ['b', 'relay'],
+    ],
+    [
+      ['ab', 'a.out', 'b.in'],
+      ['loop', 'a.out', 'a.in', true],
+    ],
+  );
+  const graph = () => controller.graphJson as GraphJson;
+  controller.setNodeClaim('a', 'gpu', 1);
+  controller.setNodeClaim('b', 'gpu', 0.5);
+  assert.deepEqual(graph().nodes[0].resources, { gpu: { amount: 1 } });
+  assert.deepEqual(controller.claimsOf('b'), { gpu: { amount: 0.5 } });
+  assert.deepEqual(controller.resources, [
+    { name: 'gpu', capacity: 1, declared: false, claimed: 1.5 },
+  ]);
+
+  controller.setResourceCapacity('gpu', 2);
+  assert.deepEqual(graph().resources, { gpu: { capacity: 2 } });
+  assert.equal(controller.resources[0].declared, true);
+  controller.undo();
+  assert.equal(graph().resources, undefined, 'none left, none written');
+  controller.redo();
+  assert.deepEqual(graph().resources, { gpu: { capacity: 2 } });
+
+  controller.setNodeClaim('b', 'gpu', null);
+  assert.equal(graph().nodes[1].resources, undefined);
+  controller.undo();
+  assert.deepEqual(controller.claimsOf('b'), { gpu: { amount: 0.5 } });
+});
+
+test('a claim of more than there is fails to compile, until it fits', async () => {
+  const controller = await loadController([['a', 'relay']], [['loop', 'a.out', 'a.in', true]]);
+  controller.setNodeClaim('a', 'gpu', 2);
+  await until(() => controller.compileError !== null);
+  assert.match(controller.compileError ?? '', /claims more than all of resource `gpu`/);
+
+  controller.setResourceCapacity('gpu', 2);
+  await until(() => controller.compileError === null);
+  assert.equal(controller.compiles, true);
+});
+
+test('a claim or capacity that cannot be one is refused, and changes nothing', async () => {
+  const controller = await loadController([['a', 'relay']], [['loop', 'a.out', 'a.in', true]]);
+  for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    controller.setNodeClaim('a', 'gpu', bad);
+    controller.setResourceCapacity('gpu', bad);
+  }
+  controller.setNodeClaim('a', '  ', 1);
+  assert.deepEqual(controller.claimsOf('a'), {});
+  assert.deepEqual(controller.resources, []);
+});
