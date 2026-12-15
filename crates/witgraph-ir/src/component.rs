@@ -92,6 +92,22 @@ impl Capability {
             items: BTreeMap::new(),
         }
     }
+
+    /// Adds to `capabilities` those of `more` with a name it does not hold yet:
+    /// nodes importing one name share one import.
+    pub fn add_unique<'a>(
+        capabilities: &mut Vec<Capability>,
+        more: impl IntoIterator<Item = &'a Capability>,
+    ) {
+        for capability in more {
+            if !capabilities
+                .iter()
+                .any(|c| c.link_name() == capability.link_name())
+            {
+                capabilities.push(capability.clone());
+            }
+        }
+    }
 }
 
 /// The public contract of a WIT-defined component.
@@ -213,5 +229,14 @@ mod tests {
         );
 
         assert_eq!(contract(vec![], vec![]).shape(), NodeShape::Reactive);
+    }
+
+    #[test]
+    fn add_unique_skips_capabilities_with_an_existing_link_name() {
+        let clock = Capability::new("demo:caps/clock@0.1.0");
+        let log = Capability::new("demo:caps/log@0.1.0");
+        let mut caps = vec![clock.clone()];
+        Capability::add_unique(&mut caps, [&clock, &log]);
+        assert_eq!(caps, vec![clock, log]);
     }
 }

@@ -19,12 +19,14 @@ use wasmtime::component::{Component, Type};
 #[cfg(feature = "compile")]
 use witgraph_ir::PackageRef;
 use witgraph_ir::{
-    Capability, CompiledConnection, CompiledGraph, ComponentContract, ComponentRef, NodeId,
-    PortDef, PortKind, PortRef,
+    Capability, CompiledConnection, CompiledGraph, ComponentContract, ComponentRef, LinkKey,
+    NodeId, PortDef, PortKind, PortRef,
 };
 use witgraph_sched::{RunShape, Scheduler};
 #[cfg(feature = "compile")]
-use witgraph_wit::compose::{LinkedProvider, imported_as, link_node};
+use witgraph_wit::compose::{
+    LinkedProvider, ProviderError, find_provider, link_node, linked_providers,
+};
 #[cfg(feature = "compile")]
 use witgraph_wit::lower::Lowered;
 
@@ -77,9 +79,6 @@ struct Parts {
     #[cfg(feature = "precompiled")]
     source: Option<String>,
 }
-
-/// What identifies a link among a node's: its import, provider and export.
-type LinkKey = (String, ComponentRef, String);
 
 /// A component checked against its contract, with its links composed in:
 /// everything preparing does except compiling.
@@ -345,7 +344,7 @@ impl<M: RuntimeMode, H: Host> RuntimeGraph<M, H> {
         let mut of_node = Vec::with_capacity(compiled.graph().nodes.len());
         for node in &compiled.graph().nodes {
             let contract = contract_of(&compiled, &node.id)?;
-            let key = (&contract.id, link_keys(&compiled, &node.id));
+            let key = (&contract.id, compiled.link_keys(&node.id));
             if let Some(&index) = index_of.get(&key) {
                 of_node.push((&node.id, index));
                 continue;
@@ -359,24 +358,7 @@ impl<M: RuntimeMode, H: Host> RuntimeGraph<M, H> {
                     entry.insert((bytes, verify(contract, bytes)?))
                 }
             };
-            // A link whose import the bytes never use is left out, so its
-            // provider need not be there.
-            let links = key
-                .1
-                .iter()
-                .map(|(import, provider, export)| {
-                    let bytes = match imported_as(lowered, import) {
-                        Some(_) => wasm.provider(provider)?,
-                        None => &[][..],
-                    };
-                    Ok(LinkedProvider {
-                        import,
-                        provider,
-                        bytes,
-                        export,
-                    })
-                })
-                .collect::<Result<Vec<_>, LoadError>>()?;
+            let links = linked_providers(lowered, &key.1, |provider| wasm.provider(provider))?;
             checked.push(Checked::new(
                 contract,
                 bytes,
@@ -671,16 +653,6 @@ fn port_types(
     }
 }
 
-/// The links of `node`, as [`PreparedComponent`] keys them: sorted.
-fn link_keys(compiled: &CompiledGraph, node: &NodeId) -> Vec<LinkKey> {
-    let mut keys: Vec<LinkKey> = compiled
-        .links_of(node)
-        .map(|l| (l.import.clone(), l.provider.clone(), l.export.clone()))
-        .collect();
-    keys.sort();
-    keys
-}
-
 /// The prepared component `node` runs: one prepared against its very
 /// contract, with its links. A node whose link leaves its provider
 /// unpinned takes the component prepared with exactly its links first, and
@@ -691,7 +663,7 @@ fn prepared_for<'p>(
     node: &NodeId,
 ) -> Result<&'p PreparedComponent, LoadError> {
     let contract = contract_of(compiled, node)?;
-    let keys = link_keys(compiled, node);
+    let keys = compiled.link_keys(node);
     let Some(same_id) = by_id.get(&contract.id) else {
         return Err(LoadError::MissingWasm {
             component: Box::new(contract.id.clone()),
@@ -895,35 +867,19 @@ impl<'w, 'a> WasmIndex<'w, 'a> {
         })
     }
 
-    /// The bytes of a link's provider. A provider has no contract for a
-    /// hash to name, so a pinned ref takes only its own key. An unpinned
-    /// one takes its own key, else the one pinned key of its world:
-    /// several are [`LoadError::AmbiguousProvider`], none
-    /// [`LoadError::MissingWasm`].
+    /// The bytes of a link's provider ([`find_provider`]): several that fit are
+    /// [`LoadError::AmbiguousProvider`], none [`LoadError::MissingWasm`].
     fn provider(&self, provider: &ComponentRef) -> Result<&'a [u8], LoadError> {
-        let missing = || LoadError::MissingWasm {
-            component: Box::new(provider.clone()),
-        };
-        if let Some(bytes) = self.get(provider) {
-            return Ok(bytes);
-        }
-        if provider.content_hash.is_some() {
-            return Err(missing());
-        }
-        // Its own key is not there, so every key of its world is pinned.
-        match self.world(provider) {
-            [] => Err(missing()),
-            [(_, bytes)] => Ok(bytes),
-            pinned => {
-                let mut candidates: Vec<ComponentRef> =
-                    pinned.iter().map(|(key, _)| (*key).clone()).collect();
-                candidates.sort();
-                Err(LoadError::AmbiguousProvider {
-                    provider: Box::new(provider.clone()),
-                    candidates,
-                })
-            }
-        }
+        let components = self.wasm.iter().map(|(id, bytes)| (id, *bytes));
+        find_provider(components, provider).map_err(|e| match e {
+            ProviderError::Missing => LoadError::MissingWasm {
+                component: Box::new(provider.clone()),
+            },
+            ProviderError::Ambiguous(candidates) => LoadError::AmbiguousProvider {
+                provider: Box::new(provider.clone()),
+                candidates,
+            },
+        })
     }
 }
 
