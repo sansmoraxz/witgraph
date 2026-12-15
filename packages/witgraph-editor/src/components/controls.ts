@@ -302,7 +302,11 @@ export class WitgraphControls extends HTMLElement {
 
     this.#btnRun.disabled = mode === 'running';
     this.#btnStep.disabled = mode === 'running';
-    this.#btnStop.disabled = mode === 'idle' || mode === 'error';
+    // A step can leave a stream going: stopping is for that too.
+    const anyRunning = [...(this.#controller?.nodes.values() ?? [])].some(
+      (node) => node.phase === 'running',
+    );
+    this.#btnStop.disabled = !anyRunning && (mode === 'idle' || mode === 'error');
     // What changes the graph waits while it runs.
     const editable = this.#controller?.editable ?? true;
     this.#btnReset.disabled = !editable;
@@ -316,18 +320,20 @@ export class WitgraphControls extends HTMLElement {
     this.#btnSnapRestore.disabled =
       !this.#controller || this.#controller.savedSnapshots.length === 0 || mode === 'running';
 
-    let badgeText = MODE_LABELS[mode];
+    // Between ticks too: a step can leave a stream going.
+    const shown: EditorMode = mode === 'idle' && anyRunning ? 'running' : mode;
+    let badgeText = MODE_LABELS[shown];
     if (mode === 'idle' && this.#controller?.lastRunDurationMs != null) {
       const ms = this.#controller.lastRunDurationMs;
       const ticks = this.#controller.lastRunTicks;
       const timeStr = ms < 1000 ? `${ms.toFixed(0)}ms` : `${(ms / 1000).toFixed(2)}s`;
-      badgeText = `Idle`;
+      badgeText = shown === 'running' ? 'Running' : 'Idle';
       this.#durationSpan.textContent = ` ${ticks} tick${ticks !== 1 ? 's' : ''} · ${timeStr}`;
     } else {
       this.#durationSpan.textContent = '';
     }
     this.#badge.childNodes[0].textContent = badgeText;
-    this.#badge.className = `badge ${MODE_BG[mode]}`;
+    this.#badge.className = `badge ${MODE_BG[shown]}`;
   }
 }
 
