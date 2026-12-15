@@ -158,6 +158,13 @@ up where it left off.
 A tick returns `Progress`, `Idle`, `Interrupted`, `StepLimitReached` or
 `Aborted` (a node called `fatal`).
 
+A node waiting on its host is not spinning: one that generates an image or text
+through an `async func` its host provides is suspended until the host answers,
+and the other nodes run meanwhile. A tick does not end while a `run` is in
+flight, though, and a feedback loop goes on as a tick ends, so tick such a
+graph with `tick_until` and a timer: each tick then ends on time, its loops go
+on, and the run carries on into the next.
+
 ## Inputs and outputs
 
 - `inject(node, port, value)` sets a value input, and `inject_wave` does the
