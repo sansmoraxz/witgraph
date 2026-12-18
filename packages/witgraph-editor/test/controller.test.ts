@@ -56,6 +56,7 @@ const wasm = await readFile(
 );
 
 const ids: Record<string, string> = {
+  'line-walk': 'test:line-walk/line-walk@0.1.0',
   'busy-loop': 'test:busy-loop/busy-loop@0.1.0',
   echo: 'test:echo/echo@0.1.0',
   relay: 'test:relay/relay@0.1.0',
@@ -526,6 +527,276 @@ test('stop leaves a worker that answers alone', async () => {
   assert.deepEqual([workers.made, workers.ended], [1, 0]);
   controller.dispose();
   controllers.splice(controllers.indexOf(controller), 1);
+});
+
+const lineWalkSource = await readFile(
+  new URL('test-fixtures/test-components/guests/line-walk/src/lib.rs', root),
+  'utf8',
+);
+
+/** The line of the `// mark: {name}` comment in `line-walk`'s source. */
+function mark(name: string): number {
+  const at = lineWalkSource.split('\n').findIndex((line) => line.endsWith(`// mark: ${name}`));
+  assert.ok(at >= 0, `no mark \`${name}\``);
+  return at + 1;
+}
+
+/** A graph of `line-walk` in a real worker, for stopping on its lines. */
+async function loadLines(
+  connections: Connection[] = [],
+  nodes: [string, string][] = [['a', 'line-walk']],
+) {
+  const workers = realWorkers();
+  const controller = await loadController(nodes, connections, {
+    worker: workers.make,
+    lines: true,
+    sources: (file) => (file.endsWith('line-walk/src/lib.rs') ? lineWalkSource : undefined),
+  });
+  const [file] = controller.lineFiles;
+  assert.ok(file?.endsWith('line-walk/src/lib.rs'), `${controller.lineFiles}`);
+  return { controller, file, workers };
+}
+
+const lineOf = (controller: EditorController) => controller.lineStop?.line;
+
+test('a run stops on a line, shows it, and goes on from it by step or continue', async () => {
+  const { controller, file } = await loadLines();
+  assert.ok(controller.linesOf(file).includes(mark('walk-first')));
+  assert.equal(await controller.sourceOf(file), lineWalkSource);
+
+  controller.toggleLineBreakpoint(file, mark('walk-first'));
+  assert.deepEqual(controller.lineBreakpoints(file), [
+    { scope: 'every-node', file, line: mark('walk-first') },
+  ]);
+  await controller.injectValue('a', 'in', '5');
+  const running = controller.run();
+  await eventually(() => controller.lineStop !== null);
+  assert.equal(controller.mode, 'paused');
+  assert.equal(lineOf(controller), mark('walk-first'));
+  assert.equal(controller.pausedNode, 'a');
+  assert.equal(controller.selectedNode, 'a', 'and its node is shown');
+
+  await controller.stepOver();
+  assert.equal(lineOf(controller), mark('walk-second'), 'over the call');
+  assert.equal(
+    controller.lineStop?.variables.find(({ name }) => name === 'a')?.value,
+    '6',
+    'and shows what it came to',
+  );
+  await controller.stepIn();
+  assert.match(controller.lineStop?.frames[0].function ?? '', /add/);
+  await controller.stepOut();
+  assert.match(controller.lineStop?.frames[0].function ?? '', /walk/);
+
+  controller.resumeBreakpoint();
+  assert.equal(controller.lineStop, null);
+  await running;
+  assert.equal(controller.mode, 'idle');
+  assert.equal(await controller.readOutput('a', 'out'), 8);
+});
+
+test('a line breakpoint stops every node, or narrowed, that node alone', async () => {
+  const { controller, file } = await loadLines(
+    [['ab', 'a.out', 'b.in']],
+    [
+      ['a', 'line-walk'],
+      ['b', 'line-walk'],
+    ],
+  );
+  const line = mark('walk-first');
+  // A click's stops every node; narrowed, only `b`. A line has one.
+  controller.toggleLineBreakpoint(file, line);
+  assert.deepEqual(controller.lineBreakpoints(file), [{ scope: 'every-node', file, line }]);
+  controller.setLineBreakpoint(file, line, { node: 'b' });
+  assert.deepEqual(controller.lineBreakpoints(file), [{ scope: { node: 'b' }, file, line }]);
+  assert.deepEqual(controller.lineBreakpointAt(file, line), { scope: { node: 'b' }, file, line });
+  const running = controller.run();
+  await eventually(() => controller.lineStop !== null);
+  // The first stop is `b`'s: `a`, which runs first, ran past the line.
+  assert.equal(controller.lineStop?.node, 'b');
+
+  controller.setLineBreakpoint(file, line, { node: 'a' });
+  assert.deepEqual(controller.lineBreakpoints(file), [{ scope: { node: 'a' }, file, line }]);
+  // A click takes it away, whichever node it was for.
+  controller.toggleLineBreakpoint(file, line);
+  assert.deepEqual(controller.lineBreakpoints(file), []);
+  controller.resumeBreakpoint();
+  await eventually(() => controller.lineStop === null);
+  await controller.stop();
+  await running;
+});
+
+test('next node finishes the node stopped in, and pauses before the next', async () => {
+  const { controller, file } = await loadLines(
+    [['ab', 'a.out', 'b.in']],
+    [
+      ['a', 'line-walk'],
+      ['b', 'line-walk'],
+    ],
+  );
+  controller.toggleLineBreakpoint(file, mark('walk-first'));
+  const running = controller.run();
+  await eventually(() => controller.lineStop !== null);
+  assert.equal(controller.lineStop?.node, 'a');
+  controller.toggleLineBreakpoint(file, mark('walk-first'));
+
+  await controller.step();
+  assert.equal(controller.lineStop, null, 'no longer in code');
+  assert.equal(controller.mode, 'paused');
+  assert.equal(controller.pausedNode, 'b', 'held before the next, not run past it');
+  assert.equal(await controller.readOutput('a', 'out'), 3, 'with this one finished');
+
+  // From there, into that node's code.
+  await controller.stepIn();
+  assert.equal(controller.lineStop?.node, 'b');
+  controller.resumeBreakpoint();
+  await eventually(() => controller.lineStop === null);
+  await controller.stop();
+  await running;
+});
+
+test('a host can say which lines are its own', async () => {
+  const { file } = await loadLines();
+  const directory = file.slice(0, -'lib.rs'.length);
+  const workers = realWorkers();
+  const under = await loadController([['a', 'line-walk']], [], {
+    worker: workers.make,
+    lines: { include: [`${directory}**`], exclude: ['**'] },
+  });
+  const own = [file, file.replace(/lib\.rs$/, 'scale.rs')];
+  assert.deepEqual(under.lineFiles, own);
+  assert.deepEqual(under.lineFilesOf('a'), own, "the node's files are its guest's");
+  assert.deepEqual(under.lineFilesOf('nowhere'), []);
+  const nowhere = await loadController([['a', 'line-walk']], [], {
+    worker: realWorkers().make,
+    lines: { include: ['/nowhere/**'], exclude: ['**'] },
+  });
+  assert.deepEqual(nowhere.lineFiles, []);
+});
+
+test('a step never stops in what a macro generated', async () => {
+  const { controller, file } = await loadLines();
+  controller.toggleLineBreakpoint(file, mark('run-walk'));
+  const running = controller.run();
+  await eventually(() => controller.lineStop !== null);
+  controller.toggleLineBreakpoint(file, mark('run-walk'));
+  const seen: (number | undefined)[] = [];
+  while (controller.lineStop && seen.length < 40) {
+    seen.push(lineOf(controller));
+    await controller.stepIn();
+  }
+  assert.ok(seen.includes(mark('add-body')), `${seen}`);
+  assert.ok(!seen.includes(1), `the \`generate!\` line: ${seen}`);
+  await running;
+});
+
+test('stop ends a guest stopped on a line, in time, and its breakpoints stay', async () => {
+  const { controller, file, workers } = await loadLines();
+  controller.toggleLineBreakpoint(file, mark('walk-first'));
+  const running = controller.run();
+  await eventually(() => controller.lineStop !== null);
+
+  const started = performance.now();
+  await controller.stop();
+  await running;
+  assert.ok(performance.now() - started < 1500, 'it was not left to be taken for stuck');
+  assert.equal(controller.mode, 'idle');
+  assert.equal(controller.lineStop, null);
+  assert.deepEqual([workers.made, workers.ended], [1, 0], 'the worker answered');
+
+  // The next run stops there again.
+  assert.deepEqual(controller.lineBreakpoints(file), [
+    { scope: 'every-node', file, line: mark('walk-first') },
+  ]);
+  const again = controller.run();
+  await eventually(() => controller.lineStop !== null);
+  assert.equal(lineOf(controller), mark('walk-first'));
+  // Restarting runs on to it too, and is over only when that run is.
+  const restarted = controller.restart();
+  await eventually(() => controller.lineStop !== null && controller.mode === 'paused');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await eventually(() => controller.lineStop !== null);
+  await controller.stop();
+  await Promise.all([again, restarted]);
+  assert.equal(controller.mode, 'idle');
+});
+
+test('pausing stops a guest mid-spin, and stopping it from there ends it', async () => {
+  const { controller, workers } = await loadLines();
+  await controller.injectValue('a', 'spin', '4000000000');
+  const running = controller.run();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  controller.pause();
+  assert.equal(controller.mode, 'paused');
+  await eventually(() => controller.lineStop !== null);
+  assert.match(controller.lineStop?.frames[0].function ?? '', /spin/);
+
+  // Let go, it spins on with nothing in the way, so it is the worker that goes.
+  await controller.stop();
+  await running;
+  assert.equal(controller.mode, 'idle');
+  assert.deepEqual([workers.made, workers.ended], [2, 1]);
+});
+
+test('breakpoints stay through a reload, and a step in goes from a node into its code', async () => {
+  const { controller, file } = await loadLines();
+  // The node's: it goes with it when it is renamed.
+  controller.setLineBreakpoint(file, mark('walk-first'), { node: 'a' });
+  controller.moveNode('a', 10, 10);
+  await controller.injectValue('a', 'in', '1');
+  controller.renameNode('a', 'renamed');
+  await eventually(() => controller.nodes.has('renamed') && controller.lineFiles.length > 0);
+  const running = controller.run();
+  await eventually(() => controller.lineStop !== null);
+  assert.equal(controller.lineStop?.node, 'renamed');
+  assert.deepEqual(controller.lineBreakpoints(file), [
+    { scope: { node: 'renamed' }, file, line: mark('walk-first') },
+  ]);
+  controller.toggleLineBreakpoint(file, mark('walk-first'));
+  assert.deepEqual(controller.lineBreakpoints(file), []);
+  controller.resumeBreakpoint();
+  await running;
+
+  // Held at a node, stepping in stops at its first line.
+  const stepped = controller.step();
+  await stepped;
+  assert.equal(controller.pausedNode, 'renamed');
+  assert.equal(controller.lineStop, null);
+  await controller.stepIn();
+  assert.equal(controller.lineStop?.node, 'renamed');
+  await controller.stop();
+});
+
+test('lines are off unless asked for, even of a guest with debug info', async () => {
+  const controller = await loadController([['a', 'line-walk']]);
+  assert.deepEqual(controller.lineFiles, []);
+  assert.deepEqual(controller.linesOf('anything'), []);
+  await controller.injectValue('a', 'in', '5');
+  await controller.run();
+  assert.equal(controller.lineStop, null);
+  assert.equal(await controller.readOutput('a', 'out'), 8);
+});
+
+test('with no debug info or no way to stop, a graph has no lines, and runs', async () => {
+  const none = await loadController([['e', 'echo']], [], { lines: true });
+  assert.deepEqual(none.lineFiles, []);
+  await none.run();
+  assert.equal(none.mode, 'idle');
+
+  const scope = globalThis as { crossOriginIsolated?: boolean };
+  scope.crossOriginIsolated = false;
+  try {
+    const controller = await loadController([['e', 'echo']], [], { lines: true });
+    assert.deepEqual(controller.lineFiles, []);
+    assert.ok(
+      controller.traceEvents.some(
+        (e) => e.event === 'warning' && /shared memory/.test(e.message ?? ''),
+      ),
+      'and the timeline says why',
+    );
+  } finally {
+    delete scope.crossOriginIsolated;
+  }
 });
 
 test('moveNode updates position', async () => {

@@ -19,6 +19,7 @@ stream through grayscale and invert filters.](assets/editor-demo.gif)
 | `<witgraph-catalog>`   | The components available to add. Drag one onto the canvas.                                                                              |
 | `<witgraph-inspector>` | Details for whatever is selected: a node, a connection, or the graph.                                                                   |
 | `<witgraph-controls>`  | The toolbar: run, step, stop, reset, tick rate, breakpoints, undo and redo, layout, snapshots, import and export.                       |
+| `<witgraph-source>`    | The selected node's source files, line breakpoints, call stack and variables when debugging source lines.                               |
 | `<witgraph-timeline>`  | A trace of what ran, when, and what faulted.                                                                                            |
 
 Put them anywhere on your page. They all share one `EditorController`.
@@ -66,8 +67,42 @@ Put them anywhere on your page. They all share one `EditorController`.
   on into the next tick, so the rest of the graph keeps advancing beside it.
 - Each node shows its state: pending, running, idle, faulted or cancelled. A
   fault shows its cause and, when it is known, which node caused it.
-- **Breakpoints.** Toggle one on a node (toolbar _BP_ button, right-click, or F9).
-  The run pauses before that node's next run.
+- **Graph and Code.** Debugging works at two levels, kept apart in the toolbar:
+
+  | Level                                   | Step                                                | Breakpoint                    | Badge              |
+  | --------------------------------------- | --------------------------------------------------- | ----------------------------- | ------------------ |
+  | **Graph**: whole nodes                  | **Next node**                                       | **Break on node** (F9)        | _Paused at a node_ |
+  | **Code**: lines of a guest, if debugged | **Over** (F10), **Into** (F11), **Out** (Shift+F11) | A click in the panel's gutter | _Paused on a line_ |
+
+  A click in the gutter sets a breakpoint, as in any debugger: every node running the line
+  stops there. A click on it takes it away. Its right-click menu narrows it to the node on show,
+  so that another node of its component runs past, or widens it to every node again. A
+  breakpoint for every node is a dot, one for the node on show a ringed dot, and one for another
+  node a faint ring, which this node runs past. Setting `controller.breakpointClickScope = 'node'`
+  flips the click default to only the node on show, with the menu offering every node. Where a
+  guest stops is said with its file, in the panel and in the status.
+
+  They go together. **Next node** from a line finishes that node and pauses before the next, and
+  **Into** from a node about to run stops at its first line. F10 does what is next at the level it
+  is stopped at. **Pause** stops at whichever comes first, and **Continue** at the next of either.
+- **Stopping in a stream.** A node's `run` starts its stream's work and often ends long
+  before it does, and it runs again only when its inputs change once the stream has ended.
+  So _Break on node_ stops a stream node once per stream, however many items pass. To stop
+  for each item, click the gutter on a line of the loop that handles them.
+- **Source lines.** Off unless you ask for it, as it **slows guests down significantly**. Load with
+  `lines: true`, or `lines: { include, exclude, anchor, known }` to say what counts as the guest's
+  own, and a guest built with debug info can be stopped on a line of its own code, even a node
+  that is spinning. The source panel shows the files of the selected node's guest, and none with
+  no node selected. A stop selects its node, and the panel follows it from file to file, and lists
+  the call stack, where choosing a caller shows the line it is waiting on, in whichever file, and
+  the variables in scope, marking what changed since the last stop in that function. Selecting
+  another node while stopped shows its files, unmarked, until you select the stopped one again. A
+  caller's variables are out of reach. All of the graph stops with it, so previews wait until it
+  goes on. It takes a page that is cross-origin isolated
+  ([why](javascript.md#stopping-on-a-source-line)): elsewhere the graph runs as usual, and the
+  timeline says so. Without debug info in a graph, the panel and the Code buttons stay hidden.
+  In the demo, add `?debug` to the address to turn it on: the page then loads the guests as
+  `setup` built them with debug info.
 - **Values.** Select a node to see the current value of each output port.
 - **Previews.** A node can show one of its outputs inside it, as it changes:
   see [Previews](#previews).

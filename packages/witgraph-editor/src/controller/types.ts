@@ -1,8 +1,23 @@
-import type { ComponentSource, PortValues, SessionWorker, Wasm } from 'witgraph-loader';
+import type {
+  BreakpointScope,
+  ComponentSource,
+  OwnLinesOptions,
+  PortValues,
+  SessionWorker,
+  Wasm,
+} from 'witgraph-loader';
 
 // ---------------------------------------------------------------------------
 // Editor state
 // ---------------------------------------------------------------------------
+
+/** A breakpoint on a line of a guest's source: of one node, or of every node running the line. */
+export interface LineBreakpoint {
+  scope: BreakpointScope;
+  file: string;
+  /** The line it came to: the one asked for, or the next with code. */
+  line: number;
+}
 
 /** Overall mode of the editor controller. */
 export type EditorMode = 'idle' | 'running' | 'paused' | 'error';
@@ -247,6 +262,13 @@ export interface EditorLoadOptions {
    * whichever thread serves it, but with no `terminate` a node that spins cannot be ended.
    */
   worker: () => SessionWorker;
+  /**
+   * Lets a guest built with debug info be stopped on a line of its source. It needs a page
+   * that is cross-origin isolated: elsewhere the graph runs, and the timeline says why not.
+   */
+  lines?: boolean | OwnLinesOptions;
+  /** The text of a source file, by the path the debug info gives, for showing where it stops. */
+  sources?: (file: string) => string | undefined | Promise<string | undefined>;
   /** Mock replacements for nodes, keyed by node id. */
   mocks?: Record<string, (inputs: PortValues) => PortValues | Promise<PortValues>>;
 }
