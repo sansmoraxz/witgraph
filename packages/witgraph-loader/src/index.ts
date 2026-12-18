@@ -214,17 +214,6 @@ class FatalError extends Error {
   }
 }
 
-/** Ends a jco instance, logging anything disposing its host objects throws. */
-function stopInstance(instance: Record<string, any> | undefined): void {
-  const util = instance?._util;
-  if (typeof util?.stop !== 'function') return;
-  try {
-    util.stop();
-  } catch (error) {
-    console.error('stopping an instance threw:', error);
-  }
-}
-
 /** A transpiled component: instantiate it as often as it is a node. */
 interface Transpiled {
   instantiate: (
@@ -444,7 +433,6 @@ export class Session {
     this.#disposed = true;
     Session.#live.delete(this);
     for (const node of [...this.#streams.keys()]) this.#close(node);
-    for (const instance of this.#instances.values()) stopInstance(instance);
     this.#instances.clear();
     this.#inFlight.clear();
     this.#islandFault.clear();
@@ -537,7 +525,6 @@ export class Session {
     for (const node of nodes) {
       this.#epoch.set(node, (this.#epoch.get(node) ?? 0) + 1);
       this.#close(node);
-      stopInstance(this.#instances.get(node));
       const island = this.#island.get(node);
       if (island !== undefined) this.#islandFault.delete(island);
     }
@@ -640,11 +627,7 @@ export class Session {
     // An instance whose generation was abandoned meanwhile is nobody's: a
     // newer rebuild may already have run on its own.
     if (!this.#disposed && (this.#epoch.get(node) ?? 0) === epoch) {
-      const previous = this.#instances.get(node);
-      if (previous && previous !== instance) stopInstance(previous);
       this.#instances.set(node, instance);
-    } else {
-      stopInstance(instance);
     }
   }
 
