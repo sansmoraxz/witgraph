@@ -928,12 +928,14 @@ function base64(bytes: Uint8Array): string {
 export {
   describeHandle,
   type Endpoint,
+  endWorker,
   type HandleItem,
   type HandleView,
   RemoteGraph,
   RemoteSession,
   type RemoteSessionOptions,
   type ServeOptions,
+  type SessionWorker,
   serveSession,
 } from './remote.ts';
 export { WebGraph };
