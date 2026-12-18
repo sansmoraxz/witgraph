@@ -458,7 +458,7 @@ impl SchedulerCore<dyn DataPlane> {
     /// Puts a restored state in place: what `presence` and `pending` name
     /// holds a value, each island owes what `owed` says, and no guest state
     /// outlives the restore.
-    fn apply_restore(
+    pub(crate) fn apply_restore(
         &mut self,
         presence: &[witgraph_ir::InputIdx],
         pending: &[FeedbackIdx],

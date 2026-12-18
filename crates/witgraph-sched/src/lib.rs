@@ -30,6 +30,8 @@ pub use witgraph_traits::{error, mode, node, schedule};
 pub mod executor;
 pub(crate) mod island;
 pub mod latches;
+#[cfg(test)]
+mod model_tests;
 pub mod plan;
 pub(crate) mod resource;
 mod run;
