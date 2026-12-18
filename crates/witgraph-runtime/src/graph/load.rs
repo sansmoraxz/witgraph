@@ -579,6 +579,7 @@ impl<M: RuntimeMode, H: Host> RuntimeGraph<M, H> {
             host,
             engine,
             settings,
+            holds: crate::holds::RuntimeHolds::default(),
             max_island_memory: config.max_island_memory,
             shared_memory,
             binaries: island_binaries,

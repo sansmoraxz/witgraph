@@ -106,6 +106,7 @@ use witgraph_sched::{
     OptionPayload, Outcome, drive, missing_input_message,
 };
 
+use crate::holds::RuntimeHolds;
 use crate::pump::{Ended, Intake, StreamRx, Tap, export_stream, import_stream};
 use crate::shared::{Shared, SharedLimitExceeded, SharedMemory, SharedTable};
 
@@ -742,6 +743,7 @@ pub(crate) async fn run_generation<D: IslandData>(
     mut island: IslandStore<D>,
     mut generation: Generation<Value>,
     settings: StoreSettings,
+    holds: RuntimeHolds,
 ) -> Outcome<IslandStore<D>> {
     for cell in &mut island.cells {
         cell.store.data_mut().host_state().fatal = None;
@@ -751,10 +753,10 @@ pub(crate) async fn run_generation<D: IslandData>(
     // One Store needs no channels between Stores: its members are called
     // straight through its accessor.
     let failed = match island.cells.as_mut_slice() {
-        [cell] => run_cell(cell, &generation, external, budget)
+        [cell] => run_cell(cell, &generation, external, budget, &holds)
             .await
             .map_err(|error| (error, Some(0))),
-        _ => run_cells(&mut island, &generation, external, budget).await,
+        _ => run_cells(&mut island, &generation, external, budget, &holds).await,
     };
     match failed {
         Ok(()) => Ok(island),
@@ -808,6 +810,7 @@ async fn run_cell<D: IslandData>(
     generation: &Generation<Value>,
     external: Vec<Vec<Option<Value>>>,
     budget: u64,
+    holds: &RuntimeHolds,
 ) -> wasmtime::Result<()> {
     let plan = &generation.plan;
     let runs = &cell.runs;
@@ -818,6 +821,7 @@ async fn run_cell<D: IslandData>(
                 plan,
                 runs,
                 budget,
+                holds,
             };
             let send = |kind| generation.send(kind);
             drive(&members, plan, external, Value::option_payload, &send).await?;
@@ -858,6 +862,7 @@ struct Remote<'a> {
     cells: Vec<mpsc::UnboundedSender<Request>>,
     place: &'a [(usize, usize)],
     plan: &'a IslandPlan,
+    holds: &'a RuntimeHolds,
 }
 
 impl NodeCaller<CellValue> for Remote<'_> {
@@ -868,6 +873,9 @@ impl NodeCaller<CellValue> for Remote<'_> {
         member: usize,
         args: Vec<Option<CellValue>>,
     ) -> Result<Vec<(String, CellValue)>, CallFailed> {
+        if let Some(member_plan) = self.plan.members.get(member) {
+            self.holds.wait(&member_plan.node).await;
+        }
         let (reply, answer) = oneshot::channel();
         let cell = self
             .place
@@ -920,6 +928,7 @@ async fn run_cells<D: IslandData>(
     generation: &Generation<Value>,
     external: Vec<Vec<Option<Value>>>,
     budget: u64,
+    holds: &RuntimeHolds,
 ) -> Result<(), (wasmtime::Error, Option<usize>)> {
     let IslandStore { cells, place } = island;
     let place = place.as_slice();
@@ -949,6 +958,7 @@ async fn run_cells<D: IslandData>(
             cells: senders,
             place,
             plan,
+            holds,
         };
         let send = |kind| generation.send(local_event(kind));
         drive(&members, plan, external, cell_option_payload, &send).await
@@ -1219,6 +1229,7 @@ pub(crate) async fn rebuild_and_run<D: IslandData>(
     data: Vec<wasmtime::Result<D>>,
     generation: Generation<Value>,
     settings: StoreSettings,
+    holds: RuntimeHolds,
 ) -> Outcome<IslandStore<D>> {
     let parts: Vec<(&NodeId, &NodeBinary<D>)> = members
         .iter()
@@ -1244,7 +1255,7 @@ pub(crate) async fn rebuild_and_run<D: IslandData>(
         }
     };
     generation.send(IslandEventKind::Rebuilt);
-    run_generation(island, generation, settings).await
+    run_generation(island, generation, settings, holds).await
 }
 
 /// The members of an island of one Store, as the generation driver calls
@@ -1255,6 +1266,7 @@ struct Members<'a, D: IslandData> {
     runs: &'a [Func],
     /// The fuel level set before every `run` call.
     budget: u64,
+    holds: &'a RuntimeHolds,
 }
 
 impl<D: IslandData> NodeCaller<Value> for Members<'_, D> {
@@ -1265,6 +1277,7 @@ impl<D: IslandData> NodeCaller<Value> for Members<'_, D> {
         member: usize,
         args: Vec<Option<Value>>,
     ) -> wasmtime::Result<Vec<(String, Value)>> {
+        self.holds.wait(&self.plan.members[member].node).await;
         call_run(
             self.acc,
             &self.runs[member],
@@ -1412,6 +1425,7 @@ pub(crate) struct Wasmtime<H: Host> {
     pub(crate) host: H,
     pub(crate) engine: Engine,
     pub(crate) settings: StoreSettings,
+    pub(crate) holds: RuntimeHolds,
     /// What a new island Store's memory is limited to.
     pub(crate) max_island_memory: Option<usize>,
     /// The graph's shared objects' memory accounting.
@@ -1474,7 +1488,7 @@ impl<H: Host> Executor for Wasmtime<H> {
         island: Self::Island,
         generation: Generation<Value>,
     ) -> GenerationFuture<Self::Island> {
-        run_generation(island, generation, self.settings).boxed()
+        run_generation(island, generation, self.settings, self.holds.clone()).boxed()
     }
 
     fn rebuild_and_run(&self, generation: Generation<Value>) -> GenerationFuture<Self::Island> {
@@ -1499,6 +1513,7 @@ impl<H: Host> Executor for Wasmtime<H> {
             data,
             generation,
             self.settings,
+            self.holds.clone(),
         )
         .boxed()
     }

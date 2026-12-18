@@ -47,6 +47,7 @@
 pub mod engine;
 pub mod error;
 pub mod graph;
+mod holds;
 pub mod plugin;
 pub(crate) mod pump;
 pub mod shared;
@@ -57,6 +58,7 @@ pub use error::LoadError;
 #[cfg(feature = "compile")]
 pub use graph::LinkedProvider;
 pub use graph::{PreparedComponent, RuntimeConfig, RuntimeGraph, ValReader};
+pub use holds::RuntimeHolds;
 pub use plugin::{CapabilityPlugin, Extensions, PluginData, Plugins};
 pub use shared::Shared;
 pub use wasmtime::component::Val;
@@ -64,5 +66,6 @@ pub use witgraph_sched::{
     FaultReport, IslandSnapshot, NodeFault, NodePhase, NodeState, Perf, PortValues, PortVersion,
     RuntimeError, RuntimeMode, Snapshot, SnapshotError, TickResult, Trace, TraceEvent,
 };
+pub use witgraph_traits::holds::{HeldRun, HoldAt, HoldId, NodeHolds};
 pub use witgraph_traits::{OutputReader, RunningGraph};
 pub use {wasmtime, witgraph_ir, witgraph_sched, witgraph_traits};

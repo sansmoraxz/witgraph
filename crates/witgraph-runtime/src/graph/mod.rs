@@ -366,6 +366,13 @@ impl<M: RuntimeMode, H: Host> RuntimeGraph<M, H> {
         self.sched.mode()
     }
 
+    /// What holds this graph's node runs before they start, and lets them go: a debugger's
+    /// node breakpoints and stepping. Clone it to hold on to it while a tick runs. Nothing is
+    /// held until it is asked to.
+    pub fn holds(&self) -> crate::holds::RuntimeHolds {
+        self.sched.executor().holds.clone()
+    }
+
     /// The wasmtime engine every island runs on; pass it as
     /// [`RuntimeConfig::engine`] to load another graph on it.
     pub fn engine(&self) -> &Engine {
