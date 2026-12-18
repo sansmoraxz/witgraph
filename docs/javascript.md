@@ -162,6 +162,69 @@ the worker never gets to read a `shutdown`. It ends all of them, and what waits 
 rejects. A `MessagePort` will do
 for `self` and `worker`, with `serveSession` on either side of it, even on one thread.
 
+### Stopping on a source line
+
+Debugging is off unless you ask for it, as **it slows a graph down significantly**. Load with
+`lines`, and a guest built with debug info can be stopped on any line of its source. A browser
+lets a page set no breakpoint in WebAssembly, so each line gets a probe as the graph loads, which
+checks a flag and carries on. That can slow a tight loop by half, even with no breakpoint set, and
+the unoptimized build it wants is slower still. Leave it off for anything but debugging: without
+`lines`, guests run as they were built, with nothing added.
+
+```ts
+const session = await RemoteSession.load(worker, {
+  graph,
+  components,
+  wasm,
+  lines: { onStop: (stop) => show(stop.file, stop.line, stop.node, stop.frames) },
+});
+const { lines } = session;
+// `file` from `lines.filesOf(node)`, or `lines.files` for every node's. It returns the line it
+// came to. `{ node }` stops only that node; `'every-node'` each one whose guest has the line.
+lines.setBreakpoint({ node: 'walker' }, file, 42);
+// `stop.frames` is the stack: `{ function, file?, line? }`, the line a caller's call is on.
+void session.tick();
+// ... `onStop` says where it stopped, and what its variables hold; then one of:
+lines.stepOver();
+lines.stepIn();
+lines.stepOut();
+lines.resume();
+```
+
+`pause()` stops at the next line any guest reaches (`cancelPause()` takes it back if none has
+reached it yet). It and `setBreakpoint` take effect at once, even on a guest in a loop that never
+returns to its worker. A breakpoint on a line with no code comes to the next that has some. Two
+nodes of one component run the same lines: one set for a node stops it alone, and the other runs
+past at no cost. One set for a node and one for every node are two, each cleared on its own. A
+step stays with its guest: others run on past their probes.
+
+- **The page must be cross-origin isolated**, for the shared memory this goes through: serve
+  it with `Cross-Origin-Opener-Policy: same-origin` and
+  `Cross-Origin-Embedder-Policy: require-corp`. It must be a real worker too, as a stop blocks
+  its thread.
+- **Variables come with the stop**, in `stop.variables`: `{ name, type, value, children }`,
+  with `value` on one line and `children` to look into, read as the guest stopped since it
+  cannot be asked later. They are those in scope at that line of the innermost function: its
+  callers' locals are out of reach from outside them. Rust's `String`, `Vec`, slices, enums and
+  `Option` read as their source would write them, and anything else field by field. Text, lists
+  and nesting are cut off past a limit. A function's parameters hold nonsense on its opening line,
+  before it has stored them, so a step goes past that line, though a breakpoint set on it stops
+  there. Optimizing leaves few variables to read: at `opt-level = 0` you get them all, and above
+  that most show as `<optimized out>`, or are not listed at all.
+- **Stopped, the worker answers nothing.** All its guests are stopped with it, and what you ask
+  of the session waits, until `resume()` or a step. `dispose()` lets the guest go first, and
+  `endWorker` ends it where it is.
+- **Build the guest with debug info**, and `opt-level = 0` for exact lines: optimizing leaves
+  some lines with no code of their own. A guest with none has no lines, and runs as usual.
+- **Only the guest's own lines** have probes: not the standard library's, or a dependency's.
+  Stepping stays out of those, and so does their cost. Which they are is decided by
+  `lines: { include, exclude, anchor, known }`: by default, what is under the directory the
+  guest's `run` was compiled in, less the libraries witgraph knows of.
+  `lines: { exclude: ['**/bindings/**'] }` leaves out generated bindings,
+  `lines: { include: ['/home/me/project/**'], exclude: ['**'] }` picks only files under that
+  directory, and `lines: { all: true }` puts probes on every line, at about twice the time.
+  Functions all on one line, such as what a macro generates, are stepped past.
+
 ## Differences from wasmtime
 
 - No fuel or memory limits, so a node that spins blocks its thread. In a

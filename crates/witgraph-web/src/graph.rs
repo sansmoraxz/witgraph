@@ -8,11 +8,14 @@ use std::sync::Arc;
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::{Either, Shared as SharedFuture};
-use js_sys::{Array, ArrayBuffer, Function, Object, Promise, Reflect, Uint8Array};
+use js_sys::{Array, ArrayBuffer, Function, Object, Promise, Reflect, Uint8Array, Uint32Array};
 use sha2::{Digest, Sha256};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, future_to_promise};
 use witgraph_ir::{ComponentContract, ComponentRef, Graph, NodeId, PortKind, PortName, PortRef};
+use witgraph_probes::{
+    Frame, ModuleDebug, ModuleOffset, OwnLines, OwnRules, PathPattern, Spill, Variable, instrument,
+};
 use witgraph_sched::{
     NodeFault, RunShape, RuntimeError, Scheduler, Snapshot, TickResult, TraceEvent,
 };
@@ -217,6 +220,177 @@ pub fn describe_component(id: &str, bytes: &[u8]) -> Result<JsValue, JsError> {
 #[wasm_bindgen(js_name = jsName)]
 pub fn js_name(name: &str) -> String {
     crate::value::camel(name)
+}
+
+/// Which lines are a guest's own, from `{ all, include, exclude, anchor, known }`.
+fn own_lines(own: &JsValue) -> Result<OwnLines, JsError> {
+    let field = |name: &str| Reflect::get(own, &text(name)).unwrap_or(JsValue::UNDEFINED);
+    if field("all").as_bool() == Some(true) {
+        return Ok(OwnLines::All);
+    }
+    let patterns = |name: &str| -> Result<Vec<PathPattern>, JsError> {
+        let value = field(name);
+        if value.is_undefined() || value.is_null() {
+            return Ok(Vec::new());
+        }
+        let list = value
+            .dyn_into::<Array>()
+            .map_err(|_| error(format!("`{name}` is not a list of patterns")))?;
+        list.iter()
+            .map(|pattern| {
+                pattern
+                    .as_string()
+                    .map(PathPattern::new)
+                    .ok_or_else(|| error(format!("`{name}` has a pattern that is not text")))
+            })
+            .collect()
+    };
+    Ok(OwnLines::Rules(OwnRules {
+        include: patterns("include")?,
+        exclude: patterns("exclude")?,
+        anchor: field("anchor").as_bool() != Some(false),
+        known: field("known").as_bool() != Some(false),
+    }))
+}
+
+/// What a debugger needs of a core module: its `bytes` with a probe on each source line, or
+/// `null` if there is nothing to probe.
+///
+/// Returns `{ bytes, sha256, probes, calls, spill }`: `calls` has three numbers for each call
+/// in a function with probes, its offset here, its offset in `bytes` and its function, `spill`
+/// is `{ base, globals }` for [`module_variables`], `sha256` is the module's as given, and
+/// `probes` lists `{ offset, function, file, line, column }`, each at the index its probe calls
+/// the `witgraph:debug` import `probe` with, and its flag is at in the shared memory the module
+/// exports as `witgraph:debug/flags`. `own` says which lines are the guest's own: `{ all,
+/// include, exclude, anchor, known }`, the last two `true` unless `false`.
+#[wasm_bindgen(js_name = instrumentModule)]
+pub fn instrument_module(bytes: &[u8], own: &JsValue) -> Result<JsValue, JsError> {
+    let lines = own_lines(own)?;
+    let Some(instrumented) = instrument(bytes, &lines).map_err(error)? else {
+        return Ok(JsValue::NULL);
+    };
+    let probes = Array::new();
+    for probe in &instrumented.probes {
+        let object = Object::new();
+        set(&object, "offset", &JsValue::from(probe.offset.0));
+        set(&object, "function", &JsValue::from(probe.function));
+        set(&object, "file", &text(&probe.file));
+        set(&object, "line", &JsValue::from(probe.line));
+        set(&object, "column", &JsValue::from(probe.column));
+        probes.push(&object);
+    }
+    let object = Object::new();
+    set(
+        &object,
+        "bytes",
+        &Uint8Array::from(instrumented.module.as_slice()),
+    );
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    set(&object, "sha256", &text(&hex(&digest)));
+    set(&object, "probes", &probes);
+    let calls: Vec<u32> = instrumented
+        .calls
+        .iter()
+        .flat_map(|call| [call.offset.0, call.original.0, call.function])
+        .collect();
+    set(&object, "calls", &Uint32Array::from(calls.as_slice()));
+    let spill = Object::new();
+    set(&spill, "base", &JsValue::from(instrumented.spill.base));
+    set(
+        &spill,
+        "globals",
+        &JsValue::from(instrumented.spill.globals),
+    );
+    set(&object, "spill", &spill);
+    Ok(object.into())
+}
+
+/// What a module's debug info says of its variables, kept for when it stops.
+#[wasm_bindgen]
+pub struct ModuleVariables {
+    debug: ModuleDebug,
+    spill: Spill,
+}
+
+/// Keeps what a core module says of its variables: `bytes` are the original, and `spill` what
+/// [`instrument_module`] made of it. `undefined` if it says nothing.
+#[wasm_bindgen(js_name = moduleVariables)]
+pub fn module_variables(
+    bytes: &[u8],
+    spill_base: u32,
+    spill_globals: u32,
+) -> Result<Option<ModuleVariables>, JsError> {
+    let spill = Spill {
+        base: spill_base,
+        globals: spill_globals,
+    };
+    Ok(ModuleDebug::new(bytes)
+        .map_err(error)?
+        .map(|debug| ModuleVariables { debug, spill }))
+}
+
+/// A stopped guest: what its probe wrote out, and its memory.
+struct StoppedFrame<'a> {
+    spill: Spill,
+    spilled: Vec<u8>,
+    memory: &'a Uint8Array,
+}
+
+impl Frame for StoppedFrame<'_> {
+    fn local(&self, index: u32) -> Option<[u8; 8]> {
+        self.spill.local(&self.spilled, index)
+    }
+
+    fn global(&self, index: u32) -> Option<[u8; 8]> {
+        self.spill.global(&self.spilled, index)
+    }
+
+    fn read(&self, address: u32, len: u32) -> Option<Vec<u8>> {
+        let end = address.checked_add(len)?;
+        (end <= self.memory.length()).then(|| self.memory.subarray(address, end).to_vec())
+    }
+}
+
+fn variable_object(variable: &Variable) -> Object {
+    let object = Object::new();
+    set(&object, "name", &text(&variable.name));
+    set(&object, "type", &text(&variable.type_name));
+    set(&object, "value", &text(&variable.value));
+    let children = Array::new();
+    for child in &variable.children {
+        children.push(&variable_object(child));
+    }
+    set(&object, "children", &children);
+    object
+}
+
+#[wasm_bindgen]
+impl ModuleVariables {
+    /// The variables in scope at `offset` in the original module, for a guest stopped there:
+    /// `flags` is the memory it exports as `witgraph:debug/flags`, and `memory` its own. Each is
+    /// `{ name, type, value, children }`, `value` on one line and `children` to look into.
+    pub fn at(
+        &self,
+        offset: u32,
+        flags: &Uint8Array,
+        memory: &Uint8Array,
+    ) -> Result<Array, JsError> {
+        let spilled = flags.subarray(self.spill.base, flags.length()).to_vec();
+        let frame = StoppedFrame {
+            spill: self.spill,
+            spilled,
+            memory,
+        };
+        let variables = self
+            .debug
+            .variables_at(ModuleOffset(offset), &frame)
+            .map_err(error)?;
+        let found = Array::new();
+        for variable in &variables {
+            found.push(&variable_object(variable));
+        }
+        Ok(found)
+    }
 }
 
 /// A compiled graph running on this JavaScript host.
