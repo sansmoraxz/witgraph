@@ -44,7 +44,7 @@ compiling on every later load:
 
 ```rust
 // At build time.
-let prepared = PreparedComponent::new(&engine, &contract, wasm)?;
+let prepared = PreparedComponent::new(&engine, &contract, wasm_bytes)?;
 std::fs::write("sensor.bin", prepared.serialize()?)?;
 
 // At startup, possibly in a build with no compiler.
@@ -60,7 +60,7 @@ file if it's still good, and otherwise compiles the bytes and replaces it.
 ```rust
 // SAFETY: only we can write to this path.
 let prepared = unsafe {
-    PreparedComponent::load_or_compile(&engine, &contract, wasm, &[], "sensor.bin")
+    PreparedComponent::load_or_compile(&engine, &contract, wasm_bytes, &[], "sensor.bin")
 }?;
 ```
 
@@ -224,7 +224,7 @@ this isn't a leak. It doesn't happen on mimalloc.
 
 To switch, set the allocator in your binary:
 
-```rust
+```rust,ignore
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 ```
