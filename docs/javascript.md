@@ -88,10 +88,12 @@ the TypeScript and let `init` fetch the module from beside the script.
 - **The same calls as on wasmtime.** `inject`, `injectWave`, `clearInput`,
   `readOutput`, `readOutputWave`, `readHandle`, `snapshot` and `restore` return
   promises, on both hosts, and `tick` too. A handle output is read with
-  `readHandle`. Reads work while a tick runs. Writes made while one does wait
-  for it to end, and land in the order they were made, so one made while
-  paused at a breakpoint lands once you go on. On wasmtime, as here, a write
-  lands between ticks. A second tick rejects while one runs.
+  `readHandle`. Reads work while a tick runs. Writes, `rerun` and `shutdown`
+  made while one does wait for it to end, and are done in the order they were
+  made, so a write made while paused at a breakpoint lands once you go on.
+  `rerun` and `shutdown` return promises here, for that. On wasmtime, they and
+  the writes take the graph mutably, so they come between ticks there anyway.
+  A second tick rejects while one runs.
 - **Reading only what's new.** `outputVersion` says which value of an output is
   latched: a number that moves on each time the node writes it, or a snapshot
   is restored. It costs nothing to ask, so a host previewing an output on its

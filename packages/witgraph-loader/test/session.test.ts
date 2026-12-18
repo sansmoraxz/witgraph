@@ -1030,7 +1030,7 @@ test('a fatal start function during a rebuild aborts the tick, naming its node',
   assert.equal(await session.graph.readOutput('n', 'out'), 7);
   fail = true;
   session.graph.cancel('n');
-  session.graph.rerun('n');
+  await session.graph.rerun('n');
   const tick = await session.tick();
   assert.deepEqual(tick, { result: 'aborted', node: 'n', message: 'fatal: boom' });
   assert.equal(session.graph.nodeState('n').fault.kind, 'fatal');
@@ -1055,7 +1055,7 @@ test('a failed rebuild names the member whose rebuild failed', async () => {
   await session.settle();
   provide = false;
   session.graph.cancel('cons');
-  session.graph.rerun('cons');
+  await session.graph.rerun('cons');
   assert.deepEqual(await session.tick(), { result: 'progress' });
   const [fault] = session.graph.takeFaults();
   assert.deepEqual(fault.members, ['mqtt', 'cons']);
@@ -1086,10 +1086,10 @@ test('a generation dropped while it rebuilds is abandoned', async () => {
     abandon: (nodes: string[]) => void abandoned.push(nodes),
   });
   try {
-    web.inject('a', 'in', 1);
+    await web.inject('a', 'in', 1);
     await web.tick();
     web.cancel('a');
-    web.rerun('a');
+    await web.rerun('a');
     let stop!: () => void;
     const ticked = web.tick(new Promise<void>((resolve) => (stop = resolve)));
     await rebuilding.promise;
@@ -1241,7 +1241,7 @@ test('a Value is passed on as its producer returned it, and compared without con
   // An equal value runs nothing downstream; another one does.
   runs.length = 0;
   await session.graph.inject('source', 'size', 1000);
-  session.graph.rerun('source');
+  await session.graph.rerun('source');
   await session.settle();
   assert.deepEqual(runs, ['source'], 'the same bytes again: `a` does not rerun');
   runs.length = 0;
@@ -1845,10 +1845,10 @@ test('a future read to watch it still reaches its reader, and frees its tensor',
   await allDisposed(tensors);
 });
 
-test('a value written while a tick runs is written once it is over, in order', async () => {
+test('what is asked while a tick runs is done once it is over, in order', async () => {
   let release = () => {};
   let holding = true;
-  const reached = Promise.withResolvers<void>();
+  let reached = Promise.withResolvers<void>();
   const session = await load(
     [
       ['a', 'echo'],
@@ -1873,6 +1873,7 @@ test('a value written while a tick runs is written once it is over, in order', a
   const written: string[] = [];
   const first = session.graph.inject('a', 'in', 5).then(() => written.push('first'));
   const second = session.graph.injectWave('a', 'in', '7').then(() => written.push('second'));
+  const rerun = session.graph.rerun('b').then(() => written.push('rerun'));
   await assert.rejects(session.graph.tick(), /a tick is in progress/, 'one tick at a time');
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.deepEqual(written, [], 'they wait for the tick');
@@ -1880,7 +1881,24 @@ test('a value written while a tick runs is written once it is over, in order', a
   holding = false;
   release();
   await tick;
-  await Promise.all([first, second]);
-  assert.deepEqual(written, ['first', 'second']);
+  await Promise.all([first, second, rerun]);
+  assert.deepEqual(written, ['first', 'second', 'rerun']);
   assert.equal(JSON.parse(await session.graph.snapshot()).inputs.a.in, '7', 'the last one written');
+
+  // A shutdown waits as well, and ends what the tick left running.
+  reached = Promise.withResolvers<void>();
+  holding = true;
+  const again = session.tick();
+  await reached.promise;
+  let shut = false;
+  const shutdown = session.graph.shutdown().then(() => {
+    shut = true;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(shut, false, 'it waits for the tick');
+  holding = false;
+  release();
+  await again;
+  await shutdown;
+  assert.equal(session.graph.nodeState('b').phase, 'cancelled', 'the graph was stopped');
 });

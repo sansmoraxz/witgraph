@@ -925,7 +925,7 @@ export class EditorController extends EventTarget {
     this.#lastRunDurationMs = null;
     this.#lastRunTicks = 0;
     this.#stopRequested = false;
-    this.#rerunCancelled();
+    await this.#rerunCancelled();
     this.#dispatch('state-changed');
 
     const startTime = performance.now();
@@ -982,7 +982,7 @@ export class EditorController extends EventTarget {
 
     this.#mode = 'running';
     this.#stopRequested = false;
-    this.#rerunCancelled();
+    await this.#rerunCancelled();
     this.#dispatch('state-changed');
 
     const startTime = performance.now();
@@ -1036,7 +1036,7 @@ export class EditorController extends EventTarget {
     }
     this.#tickCount++;
     const stop = this.#stopRequested;
-    if (stop) this.#shutdown();
+    if (stop) await this.#shutdown();
     this.#pollState();
     await this.#pullObserved(stop);
     if (stop) return 'stopped';
@@ -1050,20 +1050,16 @@ export class EditorController extends EventTarget {
   }
 
   /** Stops every island: what is still running ends, streams included. */
-  #shutdown(): void {
-    try {
-      this.#session?.graph.shutdown();
-    } catch {}
+  async #shutdown(): Promise<void> {
+    await this.#session?.graph.shutdown().catch(() => {});
   }
 
   /** Islands a stop cancelled run again on their latched inputs. */
-  #rerunCancelled(): void {
-    for (const [id, visual] of this.#nodes) {
-      if (visual.phase !== 'cancelled') continue;
-      try {
-        this.#session?.graph.rerun(id);
-      } catch {}
-    }
+  async #rerunCancelled(): Promise<void> {
+    const graph = this.#session?.graph;
+    if (!graph) return;
+    const cancelled = [...this.#nodes].filter(([, visual]) => visual.phase === 'cancelled');
+    await Promise.all(cancelled.map(([id]) => graph.rerun(id).catch(() => {})));
   }
 
   /**
@@ -1073,8 +1069,8 @@ export class EditorController extends EventTarget {
   stop(): void {
     this.#stopRequested = true;
     if (!this.#ticking && this.#session) {
-      this.#shutdown();
-      this.#pollState();
+      // Sent now, in order with what else is asked: what it changes is polled once it is done.
+      void this.#shutdown().then(() => this.#pollState());
     }
     if (this.#breakpointResolve) {
       this.#breakpointResolve();

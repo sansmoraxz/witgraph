@@ -548,7 +548,7 @@ test('only what is previewed or selected is recorded', async () => {
   // Selected, the inspector shows it: it is recorded from then on.
   controller.select('n');
   assert.equal(controller.isObserved('n', 'out'), true);
-  await pause(0);
+  await until(() => controller.observe('n', 'out').count === 1);
   assert.equal(controller.observe('n', 'out').count, 1, 'what it holds now');
   await controller.step();
   assert.equal(controller.observe('n', 'out').count, 2);
@@ -724,3 +724,11 @@ test('a future of a handle is kept and released like a stream item', async () =>
   assert.equal(typeof view.latest, 'string', 'its component names no viewer: described');
   assert.equal(tensors.live.size, 0);
 });
+
+/** Waits until `ready` holds. */
+async function until(ready: () => boolean): Promise<void> {
+  for (let at = 0; at < 500 && !ready(); at++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(ready(), 'timed out waiting for condition');
+}
