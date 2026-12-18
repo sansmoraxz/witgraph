@@ -426,6 +426,7 @@ test.describe('WIT Graph Editor Demo', () => {
     expect(rows).toBe(1000);
 
     await controls.locator('button.stop').click();
+    await expect(controls.locator('button.run')).toBeEnabled();
     // A trace started over takes its rows with it.
     await timeline.evaluate(async (el: WitgraphTimeline) => {
       const controller = el.controller;
@@ -564,4 +565,35 @@ test.describe('Video pipeline demo', () => {
     const preview = await node.locator('.node-preview').boundingBox();
     expect(preview!.width).toBeGreaterThan(before!.width + 40);
   });
+});
+
+test('a node that spins leaves the page live', async ({ page }) => {
+  await page.goto('/?graph=spin');
+  await expect(page.locator('#status')).toHaveClass(/ready/, { timeout: 30_000 });
+  const canvas = page.locator('witgraph-canvas');
+  await canvas.evaluate((el: WitgraphCanvas) =>
+    el.controller?.injectValue('busy', 'action', 'spin'),
+  );
+  await page.locator('witgraph-controls').locator('button.run').click();
+  await expect(page.locator('witgraph-controls').locator('.badge')).toContainText('Running');
+  // Long enough for the node to be well into its loop.
+  await page.waitForTimeout(500);
+  const frames = await page.evaluate(
+    () =>
+      new Promise<number>((resolve) => {
+        let count = 0;
+        const started = performance.now();
+        const frame = () => {
+          count += 1;
+          if (performance.now() - started < 500) requestAnimationFrame(frame);
+          else resolve(count);
+        };
+        requestAnimationFrame(frame);
+      }),
+  );
+  expect(frames).toBeGreaterThan(5);
+  // And it still answers: choosing nothing, then the node again, shows in the inspector.
+  await canvas.evaluate((el: WitgraphCanvas) => el.controller?.select(null));
+  await canvas.evaluate((el: WitgraphCanvas) => el.controller?.select('busy'));
+  await expect(page.locator('witgraph-inspector').locator('.node-id')).toHaveValue('busy');
 });
