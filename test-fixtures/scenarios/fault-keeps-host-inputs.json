@@ -1,0 +1,91 @@
+{
+  "description": "A fault stops only its island, keeping other islands and host inputs intact, and a new input rebuilds it.",
+  "nodes": [
+    {
+      "id": "busy",
+      "guest": "busy-loop"
+    },
+    {
+      "id": "e",
+      "guest": "echo"
+    }
+  ],
+  "connections": [],
+  "steps": [
+    {
+      "do": "inject",
+      "at": "e.in",
+      "wave": "4"
+    },
+    {
+      "do": "settle"
+    },
+    {
+      "do": "output",
+      "at": "e.out",
+      "expect": "4"
+    },
+    {
+      "do": "runs",
+      "expect": {
+        "busy": 1,
+        "e": 1
+      }
+    },
+    {
+      "do": "inject",
+      "at": "busy.action",
+      "wave": "trap"
+    },
+    {
+      "do": "tick",
+      "expect": "progress"
+    },
+    {
+      "do": "faults",
+      "expect": [
+        {
+          "kind": "trap",
+          "culprit": "busy"
+        }
+      ]
+    },
+    {
+      "do": "phase",
+      "node": "busy",
+      "expect": "faulted"
+    },
+    {
+      "do": "phase",
+      "node": "e",
+      "expect": "idle"
+    },
+    {
+      "do": "output",
+      "at": "e.out",
+      "expect": "4"
+    },
+    {
+      "do": "inject",
+      "at": "busy.action",
+      "wave": "finish"
+    },
+    {
+      "do": "settle"
+    },
+    {
+      "do": "phase",
+      "node": "busy",
+      "expect": "idle"
+    },
+    {
+      "do": "output",
+      "at": "e.out",
+      "expect": "4"
+    },
+    {
+      "do": "faults",
+      "expect": []
+    }
+  ]
+}

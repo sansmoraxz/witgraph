@@ -1,0 +1,90 @@
+{
+  "description": "A snapshot captures a feedback loop's latched values and queued work, and restoring carries it on.",
+  "nodes": [
+    {
+      "id": "busy",
+      "guest": "busy-loop"
+    },
+    {
+      "id": "r",
+      "guest": "relay"
+    }
+  ],
+  "connections": [
+    {
+      "id": "br",
+      "from": "busy.done",
+      "to": "r.in"
+    },
+    {
+      "id": "rr",
+      "from": "r.out",
+      "to": "r.add",
+      "feedback": true
+    }
+  ],
+  "steps": [
+    {
+      "do": "tick"
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "output",
+      "at": "r.out",
+      "expect": "4"
+    },
+    {
+      "do": "snapshot",
+      "expect": {
+        "quiescent": true,
+        "inputs": {
+          "r": {
+            "add": "4",
+            "in": "1"
+          }
+        },
+        "outputs": {
+          "busy": {
+            "done": "1"
+          },
+          "r": {
+            "out": "4"
+          }
+        },
+        "feedback": {},
+        "islands": [
+          {
+            "members": ["r"],
+            "running": null,
+            "queued": true
+          }
+        ]
+      }
+    },
+    {
+      "do": "restore"
+    },
+    {
+      "do": "phase",
+      "node": "r",
+      "expect": "pending"
+    },
+    {
+      "do": "tick",
+      "expect": "progress"
+    },
+    {
+      "do": "output",
+      "at": "r.out",
+      "expect": "5"
+    }
+  ]
+}

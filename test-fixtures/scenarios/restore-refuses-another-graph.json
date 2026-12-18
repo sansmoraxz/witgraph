@@ -1,0 +1,64 @@
+{
+  "description": "A snapshot with a port the graph lacks changes nothing.",
+  "nodes": [
+    {
+      "id": "e",
+      "guest": "echo"
+    }
+  ],
+  "connections": [],
+  "steps": [
+    {
+      "do": "inject",
+      "at": "e.in",
+      "wave": "4"
+    },
+    {
+      "do": "settle"
+    },
+    {
+      "do": "snapshot",
+      "expect": {
+        "inputs": {
+          "e": {
+            "in": "4"
+          }
+        },
+        "outputs": {
+          "e": {
+            "out": "4"
+          }
+        }
+      }
+    },
+    {
+      "do": "restore",
+      "patch": {
+        "inputs": {
+          "e": {
+            "nope": "1"
+          }
+        }
+      },
+      "error": "not a Value input port"
+    },
+    {
+      "do": "output",
+      "at": "e.out",
+      "expect": "4"
+    },
+    {
+      "do": "inject",
+      "at": "e.in",
+      "wave": "5"
+    },
+    {
+      "do": "settle"
+    },
+    {
+      "do": "output",
+      "at": "e.out",
+      "expect": "5"
+    }
+  ]
+}
