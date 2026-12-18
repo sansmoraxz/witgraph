@@ -31,6 +31,7 @@ const SVG_CSS = `
      Before .selected below, which says more, so wins at the same specificity. */
   .node-group:hover .node-body { stroke: color-mix(in srgb, var(--wg-primary) 55%, var(--wg-surface-hover)); stroke-width: 1.5; }
   .node-group.selected .node-body { stroke: var(--wg-primary); stroke-width: 2; }
+  .node-group.paused-here .node-body { stroke: var(--wg-warning); stroke-width: 3; stroke-dasharray: 6 3; }
   .node-header { rx: var(--_node-radius); }
   .node-header.pending { fill: var(--wg-phase-pending); }
   .node-header.running { fill: var(--wg-phase-running); }
@@ -341,6 +342,7 @@ export class WitgraphCanvas extends HTMLElement {
         this.#updateNodeGroup(g, node);
       }
       g.classList.toggle('selected', id === selectedNodeId);
+      g.classList.toggle('paused-here', id === this.#controller?.pausedNode);
     }
     this.#updatePreviews();
 
