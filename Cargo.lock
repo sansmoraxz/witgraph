@@ -3508,6 +3508,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "witgraph-probes"
+version = "0.1.0"
+dependencies = [
+ "gimli",
+ "rustc-demangle",
+ "test-components",
+ "thiserror 2.0.21",
+ "wasm-encoder 0.261.0",
+ "wasmparser 0.261.0",
+ "wat",
+]
+
+[[package]]
 name = "witgraph-runtime"
 version = "0.1.0"
 dependencies = [
@@ -3573,6 +3586,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "witgraph-ir",
+ "witgraph-probes",
  "witgraph-sched",
  "witgraph-wit",
 ]
