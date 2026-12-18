@@ -22,6 +22,7 @@ import {
   type WitgraphCatalog,
   type WitgraphControls,
   type WitgraphInspector,
+  type WitgraphSource,
   type WitgraphTimeline,
 } from 'witgraph-editor';
 import type { ComponentSource } from 'witgraph-loader';
@@ -37,6 +38,7 @@ const canvas = document.querySelector('witgraph-canvas') as WitgraphCanvas;
 const controls = document.querySelector('witgraph-controls') as WitgraphControls;
 const inspector = document.querySelector('witgraph-inspector') as WitgraphInspector;
 const timeline = document.querySelector('witgraph-timeline') as WitgraphTimeline;
+const source = document.querySelector('witgraph-source') as WitgraphSource;
 const catalog = document.querySelector('witgraph-catalog') as WitgraphCatalog;
 const statusEl = document.getElementById('status')!;
 
@@ -44,6 +46,7 @@ canvas.controller = controller;
 controls.controller = controller;
 inspector.controller = controller;
 timeline.controller = controller;
+source.controller = controller;
 catalog.controller = controller;
 
 // -- Component references -----------------------------------------------------
@@ -121,6 +124,7 @@ const videoSinkRef = {
  */
 const GUESTS = [
   'busy-loop',
+  'line-walk',
   'relay',
   'stream-producer',
   'stream-consumer',
@@ -150,6 +154,11 @@ const allComponents = GUESTS.map((guest) => ({
   package: { namespace: 'test', name: guest, version: '0.1.0' },
   world: guest,
 }));
+
+const lineWalkRef = {
+  package: { namespace: 'test', name: 'line-walk', version: '0.1.0' },
+  world: 'line-walk',
+};
 
 const portKinds: GraphJson = {
   metadata: {
@@ -460,8 +469,32 @@ const spin: GraphJson = {
   connections: [],
 };
 
+/** Two nodes of a guest built with debug info: stop on a line of it, and step through. */
+const lines: GraphJson = {
+  metadata: { name: 'demo-lines', description: 'A guest with debug info, to step through.' },
+  components: allComponents,
+  nodes: [
+    {
+      id: 'first',
+      component: lineWalkRef,
+      label: 'First',
+      attrs: { 'inject.in': '5' },
+    },
+    // `scale` runs `scale.rs`, the guest's second file: a breakpoint there has something to stop.
+    { id: 'second', component: lineWalkRef, label: 'Second', attrs: { 'inject.scale': '2' } },
+  ],
+  connections: [
+    {
+      id: 'first-second',
+      from: { node: 'first', port: 'out' },
+      to: { node: 'second', port: 'in' },
+    },
+  ],
+};
+
 const demos: Record<string, Demo> = {
   spin: { graph: spin, select: 'busy' },
+  lines: { graph: lines, select: 'first' },
   'port-kinds': {
     graph: portKinds,
     select: 'relay-a',
@@ -482,12 +515,28 @@ const demos: Record<string, Demo> = {
 
 // -- Load and display ---------------------------------------------------------
 
-async function fetchWasm(name: string): Promise<Uint8Array> {
-  const url = new URL(`../components/${name}.wasm`, import.meta.url);
+/**
+ * A guest's source, by the path its debug info gives. The dev server can read it, if it is under
+ * the repository. A built page has no such server, and shows only which lines have code.
+ */
+async function sources(file: string): Promise<string | undefined> {
+  const response = await fetch(`/@fs${file}`);
+  const type = response.headers.get('content-type') ?? '';
+  return response.ok && !type.includes('html') ? response.text() : undefined;
+}
+
+/** A guest, as built with debug info if `debug`: those are big, so left out of a built page. */
+async function fetchWasm(name: string, debug: boolean): Promise<Uint8Array> {
+  const url = debug
+    ? new URL(/* @vite-ignore */ `../components/debug/${name}.wasm`, import.meta.url)
+    : new URL(`../components/${name}.wasm`, import.meta.url);
   const resp = await fetch(url);
-  if (!resp.ok)
-    throw new Error(`Could not fetch ${name}.wasm (${resp.status}). Run \`pnpm setup\`.`);
-  return new Uint8Array(await resp.arrayBuffer());
+  const bytes = new Uint8Array(await resp.arrayBuffer());
+  // A dev server answers for a file it does not have with a page.
+  if (!resp.ok || bytes[0] !== 0 || bytes[1] !== 0x61) {
+    throw new Error(`Could not fetch ${url.pathname} (${resp.status}). Run \`pnpm setup\`.`);
+  }
+  return bytes;
 }
 
 /** The demo the page's `?graph=` names, the port kinds one by default. */
@@ -514,10 +563,14 @@ async function loadDemo(): Promise<void> {
   statusEl.textContent = 'Fetching test components...';
 
   try {
+    // Only with `?debug`: it slows every guest with debug info. An isolated page is what can
+    // stop on a line at all, so only that is worth the debug builds.
+    const debug = new URLSearchParams(location.search).has('debug');
+    const debugBuilds = debug && crossOriginIsolated;
     const components: ComponentSource[] = await Promise.all(
       GUESTS.map(async (guest) => ({
         id: `test:${guest}/${guest}@0.1.0`,
-        bytes: await fetchWasm(guest),
+        bytes: await fetchWasm(guest, debugBuilds),
       })),
     );
 
@@ -543,7 +596,7 @@ async function loadDemo(): Promise<void> {
       return made;
     };
 
-    await controller.load({ graph: demo.graph, components, wasm, worker });
+    await controller.load({ graph: demo.graph, components, wasm, worker, lines: debug, sources });
 
     statusEl.textContent = 'Computing layout...';
     await controller.autoLayout();
@@ -573,7 +626,13 @@ function updateStatus(): void {
   } else if (mode === 'paused') {
     state = 'paused';
     const node = controller.pausedNode;
-    text = `Paused${node ? ` at ${node}` : ''}. Step runs it, Continue goes on to the next breakpoint.`;
+    const line = controller.lineStop;
+    const inStream = controller.islands.some(
+      (group) => group.length > 1 && group.includes(node ?? ''),
+    );
+    text = line
+      ? `Stopped at line ${line.line} of ${line.file.split('/').at(-1)}${line.node || node ? ` in ${line.node ?? node}` : ''}. Over, Into and Out move through its code; Next node finishes it.`
+      : `Paused before node ${node ?? '?'}. Next node runs it${controller.lineFiles.length > 0 ? ', Into goes into its code' : ''}.${inStream ? ' It runs once per stream: to stop on each item, stop on a line of its code.' : ''}`;
   } else if (mode === 'error') {
     state = 'error';
     text = 'The run stopped on an error. The timeline says what failed.';
