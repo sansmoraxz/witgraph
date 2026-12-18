@@ -925,4 +925,15 @@ function base64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+export {
+  describeHandle,
+  type Endpoint,
+  type HandleItem,
+  type HandleView,
+  RemoteGraph,
+  RemoteSession,
+  type RemoteSessionOptions,
+  type ServeOptions,
+  serveSession,
+} from './remote.ts';
 export { WebGraph };
