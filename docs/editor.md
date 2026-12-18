@@ -63,8 +63,13 @@ Put them anywhere on your page. They all share one `EditorController`.
 - **Values.** Select a node to see the current value of each output port.
 - **Previews.** A node can show one of its outputs inside it, as it changes:
   see [Previews](#previews).
-- **Inputs.** Give a node an `inject.<port>` attribute to feed that input a
-  fixed value.
+- **Inputs.** Each Value input has a row on its node, beside its port. One fed by a
+  connection shows the value it is given. One fed by nothing has a box: type a value in it
+  as WAVE text and press Enter, or leave the box, to inject it, and empty the box to
+  clear it. A value it refuses marks the box, with why in its tooltip, and Escape puts
+  back what is injected. An input fed only by feedback has a box too, for its value on
+  the first tick. What is injected is kept as the node's `inject.<port>` attribute, and
+  the inspector can inject it as well.
 - **Mock mode.** In the inspector, turn on _Mock Mode_ for a node to skip its
   WebAssembly and give each output a value (written as WAVE text) instead.
   This is useful for trying a graph before every component exists.
