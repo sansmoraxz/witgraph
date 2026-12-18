@@ -205,16 +205,7 @@ impl OutputReader for ValReader {
         node: &NodeId,
         port: &PortName,
     ) -> Result<Option<String>, RuntimeError> {
-        let Some(val) = self.read_output(node, port).await? else {
-            return Ok(None);
-        };
-        val.to_wave()
-            .map(Some)
-            .map_err(|e| RuntimeError::ValueType {
-                node: node.clone(),
-                port: port.clone(),
-                message: e.to_string(),
-            })
+        wave_of(node, port, self.read_output(node, port).await?)
     }
 
     async fn read_handle(
@@ -229,9 +220,47 @@ impl OutputReader for ValReader {
         }
     }
 
+    async fn read_input(
+        &self,
+        node: &NodeId,
+        port: &PortName,
+    ) -> Result<Option<Val>, RuntimeError> {
+        match self.0.read_input(node, port)? {
+            Some(Value::Handle(_)) => Err(RuntimeError::NotAValuePort {
+                node: node.clone(),
+                port: port.clone(),
+                direction: PortDirection::Input,
+            }),
+            value => Ok(value.map(Value::into_val)),
+        }
+    }
+
+    async fn read_input_wave(
+        &self,
+        node: &NodeId,
+        port: &PortName,
+    ) -> Result<Option<String>, RuntimeError> {
+        wave_of(node, port, self.read_input(node, port).await?)
+    }
+
     fn output_version(&self, node: &NodeId, port: &PortName) -> Result<PortVersion, RuntimeError> {
         self.0.output_version(node, port)
     }
+}
+
+/// A value of `node.port`, as WAVE text.
+fn wave_of(
+    node: &NodeId,
+    port: &PortName,
+    val: Option<Val>,
+) -> Result<Option<String>, RuntimeError> {
+    val.map(|val| val.to_wave())
+        .transpose()
+        .map_err(|e| RuntimeError::ValueType {
+            node: node.clone(),
+            port: port.clone(),
+            message: e.to_string(),
+        })
 }
 
 impl<M: RuntimeMode, H: Host> RunningGraph for RuntimeGraph<M, H> {

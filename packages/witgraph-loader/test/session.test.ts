@@ -1841,3 +1841,36 @@ test('a future read to watch it still reaches its reader, and frees its tensor',
   assert.ok(watched[0] instanceof tensors.imports.Tensor);
   await allDisposed(tensors);
 });
+
+test('a held run reads its latched inputs as values and as WAVE', async () => {
+  const paused = gate();
+  const held = gate();
+  const session = await load(
+    [
+      ['a', 'echo'],
+      ['b', 'echo'],
+    ],
+    [['ab', 'a.out', 'b.in']],
+    {
+      beforeRun: async (node) => {
+        if (node === 'b') {
+          paused.open();
+          await held.promise;
+        }
+      },
+    },
+  );
+  assert.equal(await session.graph.readInput('b', 'in'), undefined);
+  assert.equal(await session.graph.readInputWave('b', 'in'), undefined);
+  await session.graph.inject('a', 'in', 6);
+  const ticking = session.settle();
+  await paused.promise;
+  assert.equal(await session.graph.readInput('b', 'in'), 6);
+  assert.equal(await session.graph.readInputWave('b', 'in'), '6');
+  assert.equal(await session.graph.readInputWave('a', 'in'), '6');
+  await assert.rejects(session.graph.readInputWave('b', 'out'), /input/);
+  await assert.rejects(session.graph.readInputWave('c', 'in'), /unknown node/);
+  held.open();
+  await ticking;
+  assert.equal(await session.graph.readOutputWave('b', 'out'), '6');
+});

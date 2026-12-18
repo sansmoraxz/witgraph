@@ -1656,16 +1656,9 @@ export class EditorController extends EventTarget {
       capabilities: this.#originalOptions.capabilities,
       mocks: Object.keys(mocks).length > 0 ? mocks : undefined,
 
-      beforeRun: (node, inputs): void | Promise<void> => {
+      beforeRun: (node): void | Promise<void> => {
         if (this.#breakpoints.has(node)) {
-          this.#pausedNode = node;
-          this.#breakpointState = { node, inputs: inputs as Record<string, unknown> };
-          this.#mode = 'paused';
-          this.#pullSoon();
-          this.#dispatch('state-changed');
-          return new Promise<void>((resolve) => {
-            this.#breakpointResolve = resolve;
-          });
+          return this.#holdAtBreakpoint(session, node);
         }
         // Shown running until the tick ends, however long its run takes
         // (one reading a stream, say).
@@ -1711,6 +1704,32 @@ export class EditorController extends EventTarget {
     this.#buildVisuals();
     await this.#restoreInjections(graph);
     this.#collectCapabilities();
+  }
+
+  /** Holds a node's run at a breakpoint, reading its Value inputs as WAVE text. */
+  async #holdAtBreakpoint(session: Session | null, node: string): Promise<void> {
+    const inputs = await this.#heldInputs(session, node);
+    if (this.#stopRequested) return;
+    this.#pausedNode = node;
+    this.#breakpointState = { node, inputs };
+    this.#mode = 'paused';
+    this.#pullSoon();
+    this.#dispatch('state-changed');
+    return new Promise<void>((resolve) => {
+      this.#breakpointResolve = resolve;
+    });
+  }
+
+  /** A held run's Value inputs, as WAVE text by port name: as its outputs are shown. */
+  async #heldInputs(session: Session | null, node: string): Promise<BreakpointState['inputs']> {
+    const inputs: BreakpointState['inputs'] = {};
+    for (const port of this.#nodes.get(node)?.inputs ?? []) {
+      if (port.kind !== 'value') continue;
+      inputs[port.name] = await session?.graph
+        .readInputWave(node, port.name)
+        .catch(() => undefined);
+    }
+    return inputs;
   }
 
   #collectCapabilities(): void {

@@ -46,6 +46,47 @@ fn not_a_value_output(node: &NodeId, port: &PortName) -> RuntimeError {
     }
 }
 
+/// A value of `node.port`, as WAVE text.
+fn wave_of(
+    node: &NodeId,
+    port: &PortName,
+    data: Option<Rc<Data>>,
+) -> Result<Option<String>, RuntimeError> {
+    data.map(|data| data.wave())
+        .transpose()
+        .map_err(|message| RuntimeError::ValueType {
+            node: node.clone(),
+            port: port.clone(),
+            message,
+        })
+}
+
+impl WebReader {
+    fn output_data(
+        &self,
+        node: &NodeId,
+        port: &PortName,
+    ) -> Result<Option<Rc<Data>>, RuntimeError> {
+        match self.0.read_output(node, port)? {
+            Some(WebValue::Data(data)) => Ok(Some(data)),
+            None if self.0.output_kind(node, port)? == PortKind::Value => Ok(None),
+            _ => Err(not_a_value_output(node, port)),
+        }
+    }
+
+    fn input_data(&self, node: &NodeId, port: &PortName) -> Result<Option<Rc<Data>>, RuntimeError> {
+        match self.0.read_input(node, port)? {
+            Some(WebValue::Data(data)) => Ok(Some(data)),
+            None => Ok(None),
+            _ => Err(RuntimeError::NotAValuePort {
+                node: node.clone(),
+                port: port.clone(),
+                direction: PortDirection::Input,
+            }),
+        }
+    }
+}
+
 impl OutputReader for WebReader {
     type Value = JsValue;
     type Handle = JsValue;
@@ -55,11 +96,7 @@ impl OutputReader for WebReader {
         node: &NodeId,
         port: &PortName,
     ) -> Result<Option<JsValue>, RuntimeError> {
-        match self.0.read_output(node, port)? {
-            Some(WebValue::Data(data)) => Ok(Some(data.js().clone())),
-            None if self.0.output_kind(node, port)? == PortKind::Value => Ok(None),
-            _ => Err(not_a_value_output(node, port)),
-        }
+        Ok(self.output_data(node, port)?.map(|data| data.js().clone()))
     }
 
     async fn read_output_wave(
@@ -67,19 +104,7 @@ impl OutputReader for WebReader {
         node: &NodeId,
         port: &PortName,
     ) -> Result<Option<String>, RuntimeError> {
-        match self.0.read_output(node, port)? {
-            Some(WebValue::Data(data)) => {
-                data.wave()
-                    .map(Some)
-                    .map_err(|message| RuntimeError::ValueType {
-                        node: node.clone(),
-                        port: port.clone(),
-                        message,
-                    })
-            }
-            None if self.0.output_kind(node, port)? == PortKind::Value => Ok(None),
-            _ => Err(not_a_value_output(node, port)),
-        }
+        wave_of(node, port, self.output_data(node, port)?)
     }
 
     async fn read_handle(
@@ -92,6 +117,22 @@ impl OutputReader for WebReader {
             None if self.0.output_kind(node, port)? == PortKind::Handle => Ok(None),
             _ => Err(not_a_value_output(node, port)),
         }
+    }
+
+    async fn read_input(
+        &self,
+        node: &NodeId,
+        port: &PortName,
+    ) -> Result<Option<JsValue>, RuntimeError> {
+        Ok(self.input_data(node, port)?.map(|data| data.js().clone()))
+    }
+
+    async fn read_input_wave(
+        &self,
+        node: &NodeId,
+        port: &PortName,
+    ) -> Result<Option<String>, RuntimeError> {
+        wave_of(node, port, self.input_data(node, port)?)
     }
 
     fn output_version(&self, node: &NodeId, port: &PortName) -> Result<PortVersion, RuntimeError> {
@@ -852,6 +893,31 @@ impl WebGraph {
             .map_err(output_error(node, port))
     }
 
+    /// The latched value of a Value input port, in jco's JavaScript
+    /// representation; `undefined` while it has none. It works while a tick
+    /// runs too.
+    #[wasm_bindgen(js_name = readInput)]
+    pub fn read_input(&self, node: &str, port: &str) -> Promise {
+        let reader = self.reader.clone();
+        let (node, port) = (NodeId::from(node), PortName::from(port));
+        settled(async move {
+            let value = reader.read_input(&node, &port).await.map_err(error)?;
+            Ok(value.unwrap_or(JsValue::UNDEFINED))
+        })
+    }
+
+    /// The latched value of a Value input port as WAVE text; `undefined` while
+    /// it has none. Rejects, naming the port, for a value too large to convert.
+    #[wasm_bindgen(js_name = readInputWave)]
+    pub fn read_input_wave(&self, node: &str, port: &str) -> Promise {
+        let reader = self.reader.clone();
+        let (node, port) = (NodeId::from(node), PortName::from(port));
+        settled(async move {
+            let text = reader.read_input_wave(&node, &port).await.map_err(error)?;
+            Ok(text.map_or(JsValue::UNDEFINED, |text| text.into()))
+        })
+    }
+
     /// The latched value of a Value output port, in jco's JavaScript
     /// representation; `undefined` before the node has run. It works while a
     /// tick runs too. The value is the one the node's consumers are given,
@@ -1074,14 +1140,7 @@ fn phase(phase: witgraph_sched::NodePhase) -> JsValue {
 
 /// A fault as `{ kind, message }`.
 fn fault_object(fault: &NodeFault) -> JsValue {
-    let kind = match fault {
-        NodeFault::WasmTrap { .. } => "trap",
-        NodeFault::MemoryLimit { .. } => "memory-limit",
-        NodeFault::HostcallFuelExhausted => "hostcall-fuel",
-        NodeFault::FuelExhausted => "fuel",
-        NodeFault::Fatal { .. } => "fatal",
-        NodeFault::Restart { .. } => "restart",
-    };
+    let kind = fault.kind();
     let object = Object::new();
     set(&object, "kind", &text(kind));
     set(&object, "message", &text(&fault.to_string()));

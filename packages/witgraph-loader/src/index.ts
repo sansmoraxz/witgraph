@@ -802,6 +802,8 @@ const ASYNC_CALLS = new Set([
   'inject',
   'injectWave',
   'clearInput',
+  'readInput',
+  'readInputWave',
   'readOutput',
   'readHandle',
   'readOutputWave',

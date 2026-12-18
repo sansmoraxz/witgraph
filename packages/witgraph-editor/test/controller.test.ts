@@ -191,6 +191,7 @@ test('breakpoint pauses execution', async () => {
   const runPromise = controller.run();
   await paused;
   assert.equal(controller.mode, 'paused');
+  assert.deepEqual(controller.breakpointState?.inputs, { in: '5' });
 
   controller.resumeBreakpoint();
   await runPromise;

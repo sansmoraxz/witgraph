@@ -447,6 +447,30 @@ impl<V: PortValue> LatchReader<V> {
             .map(|val| (**val).clone()))
     }
 
+    /// Checks that `node` exists and `port` is a Value input of it, and which.
+    fn value_input(&self, node: &NodeId, port: &PortName) -> Result<InputIdx, RuntimeError> {
+        self.ports
+            .node(node)
+            .ok_or_else(|| RuntimeError::UnknownNode { node: node.clone() })?;
+        self.ports
+            .input(node, port)
+            .filter(|input| self.ports.inputs()[*input].kind == PortKind::Value)
+            .ok_or_else(|| RuntimeError::NotAValuePort {
+                node: node.clone(),
+                port: port.clone(),
+                direction: PortDirection::Input,
+            })
+    }
+
+    /// The latched value of a Value input port: what its node runs on next,
+    /// or `None` while it has none.
+    pub fn read_input(&self, node: &NodeId, port: &PortName) -> Result<Option<V>, RuntimeError> {
+        let input = self.value_input(node, port)?;
+        Ok(lock(&self.latches).inputs[input]
+            .as_ref()
+            .map(|val| (**val).clone()))
+    }
+
     /// Which value of a Value or handle output port is latched: it moves on
     /// each time the node's `run` writes the port, so a host can tell it has
     /// seen the latest without reading it.
