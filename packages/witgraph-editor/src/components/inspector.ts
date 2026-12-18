@@ -2,7 +2,11 @@ import { createElement, History, Trash2 } from 'lucide';
 import type { EditorController } from '../controller/editor-controller.ts';
 import type { NodeVisual, PortVisual } from '../controller/types.ts';
 import { defaultViewer } from '../controller/visual.ts';
-import { outputText } from '../util/output-text.ts';
+import { MAX_WAVE_BYTES } from '../util/output-text.ts';
+import { readableLine } from '../util/readable.ts';
+import { weight } from '../util/weight.ts';
+import { summarize } from '../viewers/text.ts';
+import { WitgraphInjectField, WitgraphOutputValue } from './port-fields.ts';
 import { adoptStyles } from './shared-styles.ts';
 
 const PHASE_BG: Record<string, string> = {
@@ -19,9 +23,6 @@ const KIND_BG: Record<string, string> = {
   future: 'bg-wg-port-future',
   handle: 'bg-wg-port-handle',
 };
-
-const BTN =
-  'bg-wg-surface text-wg-text border border-wg-text-dim rounded px-2 py-1 cursor-pointer text-xs hover:bg-wg-surface-hover transition-all shadow-sm';
 
 const EXTRA_CSS = `
   :host { display: block; height: 100%; overflow-y: auto; overflow-x: hidden; background-color: var(--wg-bg);
@@ -54,7 +55,7 @@ const EXTRA_CSS = `
   input[type="checkbox"] { accent-color: var(--wg-primary); width: 14px; height: 14px; cursor: pointer; padding: 0; }
   .fault-bg { background: color-mix(in srgb, var(--wg-error) 8%, transparent); border-left: 2px solid var(--wg-error); }
   .bp-bg { background: color-mix(in srgb, var(--wg-warning) 8%, transparent); border-left: 2px solid var(--wg-warning); }
-  .port-val { white-space: pre-wrap; word-break: break-all; }
+  .port-val { overflow-wrap: anywhere; }
   .focus-ring:focus { border-color: var(--wg-primary); outline: none; box-shadow: 0 0 0 2px color-mix(in srgb, var(--wg-primary) 25%, transparent); }
   .section-accent { border-left: 2px solid var(--wg-primary); padding-left: 8px; }
   .section-accent-in { border-left-color: var(--wg-primary); }
@@ -82,9 +83,10 @@ function signature(root: Element): string {
   return [root.outerHTML, ...values].join('\u0000');
 }
 
-/** Whether `el` takes typing: a text field, a text area or a list. */
+/** Whether `el` takes typing: a text field, a text area or a list, in a field's own root too. */
 function isEditable(el: Element | null): boolean {
   if (!el) return false;
+  if (el.shadowRoot?.activeElement) return isEditable(el.shadowRoot.activeElement);
   const tag = el.tagName;
   return (
     tag === 'TEXTAREA' ||
@@ -95,8 +97,7 @@ function isEditable(el: Element | null): boolean {
 
 export class WitgraphInspector extends HTMLElement {
   #controller: EditorController | null = null;
-  // Not on `output-changed`: stream items are previewed in the node, and
-  // re-rendering for each would reset whatever is being typed here.
+  // Not on `output-changed`: values show in fields of their own, which follow them.
   #onStateChanged = () => this.render();
   /** What is shown: its {@link signature}, and what it inspects. */
   #shown: { signature: string; subject: string } | null = null;
@@ -210,10 +211,6 @@ export class WitgraphInspector extends HTMLElement {
     const nodeId = controller.selectedNode;
     const node = nodeId ? controller.nodes.get(nodeId) : undefined;
     return node ? this.#buildInspector(node) : this.#buildGraphProperties();
-  }
-
-  #outputText(node: string, port: string): string {
-    return this.#controller ? outputText(this.#controller, node, port) : '-';
   }
 
   #el(tag: string, cls: string, text?: string): HTMLElement {
@@ -558,12 +555,15 @@ export class WitgraphInspector extends HTMLElement {
       for (const [key, val] of Object.entries(bp.inputs)) {
         const entry = this.#el('div', 'flex items-center gap-2 font-mono text-xs py-0.5');
         entry.appendChild(this.#el('span', 'text-wg-text font-semibold', key));
+        // As an output with no value, or one too large, is shown.
+        const shown =
+          val === undefined
+            ? '-'
+            : weight(val) > MAX_WAVE_BYTES
+              ? `${summarize(val)} (too large to show)`
+              : readableLine(val);
         entry.appendChild(
-          this.#el(
-            'span',
-            'text-wg-primary bg-wg-primary-5 px-1.5 py-0.5 rounded',
-            JSON.stringify(val),
-          ),
+          this.#el('span', 'text-wg-primary bg-wg-primary-5 px-1.5 py-0.5 rounded', shown),
         );
         section.appendChild(entry);
       }
@@ -788,16 +788,12 @@ export class WitgraphInspector extends HTMLElement {
       card.appendChild(topRow);
 
       if (direction === 'output') {
-        const pre = this.#el(
-          'pre',
+        const val = this.#el(
+          'div',
           'port-val font-mono text-xs mt-1.5 p-2 bg-wg-bg rounded-md text-wg-primary',
         );
-        try {
-          pre.textContent = this.#outputText(node.id, port.name);
-        } catch {
-          pre.textContent = '-';
-        }
-        card.appendChild(pre);
+        val.appendChild(this.#outputValue(node.id, port.name));
+        card.appendChild(val);
       }
 
       if (direction === 'input') {
@@ -905,53 +901,27 @@ export class WitgraphInspector extends HTMLElement {
     return wrap;
   }
 
+  /** An output's value, following it as it changes. */
+  #outputValue(node: string, port: string): HTMLElement {
+    const field = new WitgraphOutputValue();
+    field.node = node;
+    field.port = port;
+    // What tells one output's field from another's, as what is shown is compared.
+    field.dataset.node = node;
+    field.dataset.port = port;
+    if (this.#controller) field.controller = this.#controller;
+    return field;
+  }
+
   #buildInjectForm(node: NodeVisual, port: PortVisual): HTMLElement {
-    const currentValue = this.#controller?.getInjectedValue(node.id, port.name);
-    const wrap = this.#el('div', 'mt-1.5');
-
-    if (currentValue !== undefined) {
-      const valRow = this.#el('div', 'flex items-center gap-1.5 mb-1');
-      valRow.appendChild(this.#el('span', 'text-2xs text-wg-text-dim', 'Injected:'));
-      valRow.appendChild(this.#el('span', 'font-mono text-xs text-wg-success', currentValue));
-      wrap.appendChild(valRow);
-    }
-
-    const form = this.#el('div', 'flex gap-1.5 items-center');
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.className =
-      'focus-ring flex-1 bg-wg-bg text-wg-text border border-wg-text-dim rounded px-2 py-1 font-mono text-xs';
-    input.style.minWidth = '0';
-    input.placeholder = 'WAVE value…';
-    if (currentValue !== undefined) input.value = currentValue;
-
-    const injectBtn = this.#el('button', BTN, 'Inject');
-    const clearBtn = this.#el('button', `${BTN} opacity-85`, '×');
-    (clearBtn as HTMLElement).title = 'Clear';
-    form.append(input, injectBtn, clearBtn);
-
-    injectBtn.addEventListener('click', () => {
-      form.parentElement?.querySelector('.inject-error')?.remove();
-      try {
-        this.#controller!.injectValue(node.id, port.name, input.value);
-      } catch (err: unknown) {
-        const errEl = this.#el(
-          'div',
-          'inject-error text-wg-error text-xs mt-1 p-1 bg-wg-error-10 rounded',
-          err instanceof Error ? err.message : String(err),
-        );
-        form.parentElement!.appendChild(errEl);
-      }
-    });
-
-    clearBtn.addEventListener('click', () => {
-      try {
-        this.#controller!.clearInput(node.id, port.name);
-      } catch {}
-    });
-
-    wrap.appendChild(form);
-    return wrap;
+    const field = new WitgraphInjectField();
+    field.node = node.id;
+    field.port = port.name;
+    field.dataset.node = node.id;
+    field.dataset.port = port.name;
+    field.className = 'mt-1.5';
+    if (this.#controller) field.controller = this.#controller;
+    return field;
   }
 
   #buildEdgeInspector(edge: {
@@ -1032,14 +1002,10 @@ export class WitgraphInspector extends HTMLElement {
     // Current value
     wrap.appendChild(this.#el('div', 'section-accent font-semibold text-sm', 'Current Value'));
     const valEl = this.#el(
-      'pre',
+      'div',
       'port-val font-mono text-xs p-2 bg-wg-surface rounded-md text-wg-primary shadow-sm',
     );
-    try {
-      valEl.textContent = this.#outputText(edge.fromNode, edge.fromPort);
-    } catch {
-      valEl.textContent = '-';
-    }
+    valEl.appendChild(this.#outputValue(edge.fromNode, edge.fromPort));
     wrap.appendChild(valEl);
 
     return wrap;

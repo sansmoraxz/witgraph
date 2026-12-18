@@ -87,6 +87,11 @@ node previews the first one it names.
 - **Choosing.** _Preview_ in the inspector picks another output, or none. An
   output its component names no viewer for is plotted when it carries
   numbers and shown as text otherwise.
+- **Values as text.** A record shows its fields as rows, names in one column and values
+  in the other, a nested one indented under its field; a variant shows as its case, a
+  record's under it, or as `case(payload)` on a line; an absent option as `—`. The
+  inspector shows outputs so, a stream's latest item too, and a node's input field the
+  value it is fed on one line. Inject still takes WAVE text.
 - **Resizing.** Drag a node's bottom-right corner to resize it; its preview
   takes the height. Undo works.
 - **Every kind of port.** A Value output's preview keeps a value a tick (the

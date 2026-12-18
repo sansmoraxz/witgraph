@@ -21,6 +21,7 @@ import { WitgraphCanvas } from './components/canvas.ts';
 import { WitgraphCatalog } from './components/catalog.ts';
 import { WitgraphControls } from './components/controls.ts';
 import { WitgraphInspector } from './components/inspector.ts';
+import { WitgraphInjectField, WitgraphOutputValue } from './components/port-fields.ts';
 import { WitgraphTimeline } from './components/timeline.ts';
 
 export { autoLayout } from './controller/layout.ts';
@@ -30,7 +31,15 @@ export { registerViewer, viewerFor } from './viewers/registry.ts';
 export { numeric, plotPoints, seriesViewer } from './viewers/series.ts';
 export { describe, summarize, textViewer } from './viewers/text.ts';
 export type { PortViewer, ViewerInstance } from './viewers/types.ts';
-export { WitgraphCanvas, WitgraphCatalog, WitgraphControls, WitgraphInspector, WitgraphTimeline };
+export {
+  WitgraphCanvas,
+  WitgraphCatalog,
+  WitgraphControls,
+  WitgraphInjectField,
+  WitgraphInspector,
+  WitgraphOutputValue,
+  WitgraphTimeline,
+};
 
 const define = (name: string, ctor: CustomElementConstructor) =>
   customElements.get(name) || customElements.define(name, ctor);
@@ -39,6 +48,8 @@ export function registerAll(): void {
   define('witgraph-canvas', WitgraphCanvas);
   define('witgraph-controls', WitgraphControls);
   define('witgraph-inspector', WitgraphInspector);
+  define('witgraph-output-value', WitgraphOutputValue);
+  define('witgraph-inject-field', WitgraphInjectField);
   define('witgraph-timeline', WitgraphTimeline);
   define('witgraph-catalog', WitgraphCatalog);
 }

@@ -88,7 +88,7 @@ test.describe('WIT Graph Editor Demo', () => {
     // Four relays, configurable and the producer plot; the future writer
     // and the MQTT node print; the camera and both filters show frames.
     await expect(canvas.locator('.node-preview')).toHaveCount(11);
-    await expect(preview('writer')).toContainText('-');
+    await expect(preview('writer')).toContainText('—');
 
     await page.locator('witgraph-controls').locator('button.step').click();
     const timeout = 20_000;
@@ -428,8 +428,51 @@ test.describe('WIT Graph Editor Demo', () => {
 
   test('injected values from attrs are visible', async ({ page }) => {
     const inspector = page.locator('witgraph-inspector');
-    const text = await inspector.evaluate((el: HTMLElement) => el.shadowRoot?.textContent ?? '');
-    expect(text).toContain('Injected');
+    await expect(inspector.locator('witgraph-inject-field').first()).toContainText('Injected');
+  });
+
+  test('inspector output values follow live updates without losing typed inject input', async ({
+    page,
+  }) => {
+    const inspector = page.locator('witgraph-inspector');
+    const canvas = page.locator('witgraph-canvas');
+    const out = inspector.locator('witgraph-output-value[data-node="relay-a"][data-port="out"]');
+    const injectField = inspector.locator(
+      'witgraph-inject-field[data-node="relay-a"][data-port="add"]',
+    );
+    const input = injectField.locator('input');
+    await expect(out).toHaveText('-');
+
+    // Mark the inspector pane to confirm live output updates do not redraw it.
+    await inspector.evaluate((el: HTMLElement) => {
+      const root = el.shadowRoot?.querySelector('.inspector-root') as Element & {
+        marked?: boolean;
+      };
+      root.marked = true;
+    });
+
+    await input.fill('5');
+    await expect(input).toBeFocused();
+    await canvas.evaluate((el: WitgraphCanvas) => el.controller?.step());
+    await expect(out).toHaveText('1');
+    await expect(input).toBeFocused();
+    await expect(input).toHaveValue('5');
+    const samePane = await inspector.evaluate((el: HTMLElement) => {
+      const root = el.shadowRoot?.querySelector('.inspector-root') as Element & {
+        marked?: boolean;
+      };
+      return root.marked === true;
+    });
+    expect(samePane).toBe(true);
+
+    await input.press('Enter');
+    await expect(injectField).toContainText('Injected:');
+    await expect(injectField).toContainText('5');
+    await expect
+      .poll(() =>
+        canvas.evaluate((el: WitgraphCanvas) => el.controller?.getInjectedValue('relay-a', 'add')),
+      )
+      .toBe('5');
   });
 
   test('a node shows each Value input: a box to type in, or what its connection gives', async ({
