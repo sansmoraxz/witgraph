@@ -144,10 +144,27 @@ fn slot(spilled: &[u8], at: u64) -> Option<[u8; 8]> {
     spilled.get(start..start.checked_add(8)?)?.try_into().ok()
 }
 
+/// Whether `unit` was compiled from Zig: its debug info says C, so it is by its producer.
+pub(crate) fn is_zig<R: gimli::Reader>(
+    dwarf: &gimli::Dwarf<R>,
+    unit: &gimli::Unit<R>,
+) -> Result<bool, ProbeError> {
+    let root = unit.entry(unit.header.root_offset())?;
+    let Some(producer) = root.attr_value(gimli::DW_AT_producer) else {
+        return Ok(false);
+    };
+    let producer = dwarf.attr_string(unit, producer)?;
+    Ok(producer.to_string_lossy()?.starts_with("zig "))
+}
+
 /// The language of a compile unit's code, if it is one witgraph knows.
 fn language_of<R: gimli::Reader>(
+    dwarf: &gimli::Dwarf<R>,
     unit: &gimli::Unit<R>,
 ) -> Result<Option<SourceLanguage>, ProbeError> {
+    if is_zig(dwarf, unit)? {
+        return Ok(Some(SourceLanguage::Zig));
+    }
     use gimli::{
         DW_LANG_C, DW_LANG_C_plus_plus, DW_LANG_C_plus_plus_03, DW_LANG_C_plus_plus_11,
         DW_LANG_C_plus_plus_14, DW_LANG_C_plus_plus_17, DW_LANG_C_plus_plus_20, DW_LANG_C11,
@@ -389,7 +406,7 @@ fn own_rows(module: &[u8], own: &OwnLines) -> Result<Vec<Row>, ProbeError> {
         let Some(program) = unit.line_program.clone() else {
             continue;
         };
-        let language = language_of(&unit)?;
+        let language = language_of(&dwarf, &unit)?;
         // Whether each file counts, decided once.
         let mut counts: HashMap<String, bool> = HashMap::new();
         let mut lines = program.rows();
@@ -1408,7 +1425,7 @@ mod tests {
     }
 
     #[test]
-    fn run_anchors_a_guest_to_its_project() {
+    fn run_anchors_a_guest_to_its_project_in_rust_and_c() {
         let guests = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../test-fixtures/test-components/guests"
@@ -1416,6 +1433,13 @@ mod tests {
         let guests = normalized(guests);
         // Cargo compiles a workspace's crates in its directory.
         assert_eq!(root_of(&line_walk()).as_deref(), Some(guests.as_str()));
+        // The bindings, with no debug info, call the guest's `node_run`.
+        let modules = core_modules(test_components::C_WALK.wasm).unwrap();
+        let c_walk = modules.iter().max_by_key(|module| module.len()).unwrap();
+        assert_eq!(root_of(c_walk), Some(format!("{guests}/c-walk")));
+        let modules = core_modules(test_components::ZIG_WALK.wasm).unwrap();
+        let zig_walk = modules.iter().max_by_key(|module| module.len()).unwrap();
+        assert_eq!(root_of(zig_walk), Some(format!("{guests}/zig-walk/src")));
         // No `run`, no anchor.
         let plain = wat::parse_str("(module (func (export \"other\")))").unwrap();
         assert_eq!(root_of(&plain), None);

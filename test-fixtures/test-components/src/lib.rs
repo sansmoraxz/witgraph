@@ -240,6 +240,14 @@ pub const TENSOR_FUTURE_SINK: Guest = guest!("TENSOR_FUTURE_SINK_WASM", "tensor-
 /// A guest built with debug info and no optimizing, for stepping through its source.
 pub const LINE_WALK: Guest = guest!("LINE_WALK_WASM", "line-walk");
 
+/// `line-walk` written in C: `in`, `kinds` and `scale`, each `option<u32>`, → `out: u32`, built with
+/// debug info and no optimizing for its own code, `src/walk.c` and `src/scale.c`, and none for its bindings.
+pub const C_WALK: Guest = guest!("C_WALK_WASM", "c-walk");
+
+/// `line-walk` written in Zig, as `c-walk` is in C: built with debug info and no optimizing for
+/// its own code, `src/walk.zig` and `src/scale.zig`, and none for its C bindings.
+pub const ZIG_WALK: Guest = guest!("ZIG_WALK_WASM", "zig-walk");
+
 /// A streaming guest built with debug info, doubling items in a spawned task.
 pub const LINE_STREAM: Guest = guest!("LINE_STREAM_WASM", "line-stream");
 

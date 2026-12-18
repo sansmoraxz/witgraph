@@ -125,6 +125,8 @@ const videoSinkRef = {
 const GUESTS = [
   'busy-loop',
   'line-walk',
+  'c-walk',
+  'zig-walk',
   'relay',
   'stream-producer',
   'stream-consumer',
@@ -158,6 +160,16 @@ const allComponents = GUESTS.map((guest) => ({
 const lineWalkRef = {
   package: { namespace: 'test', name: 'line-walk', version: '0.1.0' },
   world: 'line-walk',
+};
+
+const cWalkRef = {
+  package: { namespace: 'test', name: 'c-walk', version: '0.1.0' },
+  world: 'c-walk',
+};
+
+const zigWalkRef = {
+  package: { namespace: 'test', name: 'zig-walk', version: '0.1.0' },
+  world: 'zig-walk',
 };
 
 const portKinds: GraphJson = {
@@ -492,9 +504,55 @@ const lines: GraphJson = {
   ],
 };
 
+/** Guests written in Rust, C and Zig, each feeding the next, all built with debug info. */
+const cLines: GraphJson = {
+  metadata: {
+    name: 'demo-c-lines',
+    description:
+      'A guest written in Rust feeding one written in C, which feeds one written in Zig, to step through each.',
+  },
+  components: allComponents,
+  nodes: [
+    {
+      id: 'rust',
+      component: lineWalkRef,
+      label: 'Rust',
+      // `scale` runs `scale.rs`, the guest's second file.
+      attrs: { 'inject.in': '5', 'inject.scale': '2' },
+    },
+    // `scale` runs `scale.c`, the guest's second file.
+    {
+      id: 'c',
+      component: cWalkRef,
+      label: 'C',
+      attrs: { 'inject.kinds': '4', 'inject.scale': '2' },
+    },
+    // `scale` runs `scale.zig`, the guest's second file.
+    {
+      id: 'zig',
+      component: zigWalkRef,
+      label: 'Zig',
+      attrs: { 'inject.kinds': '4', 'inject.scale': '2' },
+    },
+  ],
+  connections: [
+    {
+      id: 'rust-c',
+      from: { node: 'rust', port: 'out' },
+      to: { node: 'c', port: 'in' },
+    },
+    {
+      id: 'c-zig',
+      from: { node: 'c', port: 'out' },
+      to: { node: 'zig', port: 'in' },
+    },
+  ],
+};
+
 const demos: Record<string, Demo> = {
   spin: { graph: spin, select: 'busy' },
   lines: { graph: lines, select: 'first' },
+  'c-lines': { graph: cLines, select: 'c' },
   'port-kinds': {
     graph: portKinds,
     select: 'relay-a',

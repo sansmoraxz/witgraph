@@ -385,8 +385,73 @@ test('`?debug` loads debug builds, so any graph has its source to stop in', asyn
   await expect(controls.locator('button.run')).toBeEnabled({ timeout: 10_000 });
 });
 
+test('a guest written in C stops and steps, its variables as C writes them', async ({ page }) => {
+  const cText = readFileSync(
+    new URL('../../../test-fixtures/test-components/guests/c-walk/src/walk.c', import.meta.url),
+    'utf8',
+  );
+  const cMark = (name: string) =>
+    cText.split('\n').findIndex((line) => line.endsWith(`// mark: ${name}`)) + 1;
+  await page.goto('/?graph=c-lines&debug');
+  await expect(page.locator('#status')).toHaveClass(/ready/, { timeout: 30_000 });
+  const source = page.locator('witgraph-source');
+  const controls = page.locator('witgraph-controls');
+  const variables = source.locator('.variables');
+  const current = source.locator('.row.current');
+  const options = source.locator('select.file option');
+  // Those of the node selected, the C one.
+  await expect(options).toHaveText(['c-walk/src/scale.c', 'c-walk/src/walk.c'], {
+    useInnerText: true,
+  });
+  await source.locator('select.file').selectOption({ label: 'c-walk/src/walk.c' });
+
+  await source.locator(`.row[data-line="${cMark('walk-first')}"] .gutter`).click();
+  await controls.locator('button.run').click();
+  await expect(current).toHaveAttribute('data-line', String(cMark('walk-first')));
+  await expect(source.locator('.where')).toContainText('in c');
+  // What the Rust guest made of 5: `walk(5)` and `scale(2)`.
+  await expect(variables.locator('[data-path="x"]')).toContainText('12');
+  await expect(variables.locator('[data-path="x"]')).toContainText('uint32_t');
+  await page.keyboard.press('F11');
+  await expect(current).toHaveAttribute('data-line', String(cMark('add-body')));
+  await expect(source.locator('.frames .frame').first()).toContainText('add');
+  await source.locator(`.row[data-line="${cMark('walk-first')}"] .gutter`).click();
+
+  await source.locator(`.row[data-line="${cMark('kinds-end')}"] .gutter`).click();
+  await page.keyboard.press('F5');
+  await expect(current).toHaveAttribute('data-line', String(cMark('kinds-end')));
+  for (const [path, shown] of [
+    ['letter', "120 'x'"],
+    ['point', '{ .x = 3, .y = 2.5 }'],
+    ['text', '"hello"'],
+    ['list', '{ 10, 20, 30 }'],
+    ['shape', 'RECT'],
+    ['pointer', '→ { .x = 3, .y = 2.5 }'],
+  ]) {
+    await expect(variables.locator(`[data-path="${path}"]`)).toContainText(shown);
+  }
+  await expect(variables.locator('[data-path="point"]')).toContainText('struct point');
+
+  // In its second file, which the graph runs.
+  const scaleText = readFileSync(
+    new URL('../../../test-fixtures/test-components/guests/c-walk/src/scale.c', import.meta.url),
+    'utf8',
+  );
+  const scaleAdd =
+    scaleText.split('\n').findIndex((line) => line.endsWith('// mark: scale-add')) + 1;
+  await source.locator(`.row[data-line="${cMark('kinds-end')}"] .gutter`).click();
+  await source.locator('select.file').selectOption({ label: 'c-walk/src/scale.c' });
+  await source.locator(`.row[data-line="${scaleAdd}"] .gutter`).click();
+  await page.keyboard.press('F5');
+  await expect(current).toHaveAttribute('data-line', String(scaleAdd));
+  await expect(source.locator('.where')).toHaveText(`Stopped at line ${scaleAdd} of scale.c in c`);
+  await expect(source.locator('select.file')).toHaveValue(/c-walk\/src\/scale\.c$/);
+  await expect(variables.locator('[data-path="x"]')).toContainText('2');
+  await controls.locator('button.stop').click();
+});
+
 test("the panel shows the selected node's files, and none with none selected", async ({ page }) => {
-  await page.goto('/?debug');
+  await page.goto('/?graph=c-lines&debug');
   await expect(page.locator('#status')).toHaveClass(/ready/, { timeout: 30_000 });
   const canvas = page.locator('witgraph-canvas');
   const source = page.locator('witgraph-source');
@@ -395,9 +460,14 @@ test("the panel shows the selected node's files, and none with none selected", a
   const select = (node: string | null) =>
     canvas.evaluate((el: WitgraphCanvas, node) => el.controller?.select(node), node);
 
-  await expect(options).toHaveText(['relay/src/lib.rs'], { useInnerText: true });
-  await select('configurable');
-  await expect(options).toHaveText(['configurable/src/lib.rs'], { useInnerText: true });
+  await expect(options).toHaveText(['c-walk/src/scale.c', 'c-walk/src/walk.c'], {
+    useInnerText: true,
+  });
+  await canvas.locator('[data-node-id="rust"]').click();
+  await expect(options).toHaveText(['line-walk/src/lib.rs', 'line-walk/src/scale.rs'], {
+    useInnerText: true,
+  });
+  await expect(source.locator('.row', { hasText: 'mark: walk-first' })).toBeVisible();
 
   await select(null);
   await expect(source).toBeVisible();
@@ -406,30 +476,29 @@ test("the panel shows the selected node's files, and none with none selected", a
   await expect(source).toContainText('Select a node to see its source.');
 
   // A stop selects its node, and shows its file.
-  await page.goto('/?graph=lines&debug');
-  await expect(page.locator('#status')).toHaveClass(/ready/, { timeout: 30_000 });
-  await expect(options).toHaveText(['line-walk/src/lib.rs', 'line-walk/src/scale.rs'], {
-    useInnerText: true,
-  });
+  await select('rust');
   await source.locator('.row', { hasText: 'mark: walk-first' }).locator('.gutter').click();
   await controls.locator('button.run').click();
   await expect(source.locator('.row.current')).toContainText('mark: walk-first');
   await expect(source.locator('.variables')).toBeVisible();
 
-  // Another node's view is not where it stopped: nothing is marked current in it.
-  await select('second');
+  // Another node's files are not where it stopped: nothing is marked current in them.
+  await select('c');
+  await expect(options).toHaveText(['c-walk/src/scale.c', 'c-walk/src/walk.c'], {
+    useInnerText: true,
+  });
   await expect(source.locator('.row.current')).toHaveCount(0);
   await expect(source.locator('.variables')).toBeHidden();
   await expect(source.locator('.where')).toHaveText(
-    `Stopped at line ${mark('walk-first')} of lib.rs in first`,
+    `Stopped at line ${mark('walk-first')} of lib.rs in rust`,
   );
   await select(null);
   await expect(source).toContainText('Select a node to see its source.');
   await expect(source.locator('.where')).toHaveText(
-    `Stopped at line ${mark('walk-first')} of lib.rs in first`,
+    `Stopped at line ${mark('walk-first')} of lib.rs in rust`,
   );
 
-  await select('first');
+  await select('rust');
   await expect(source.locator('.row.current')).toContainText('mark: walk-first');
   await expect(source.locator('.variables')).toBeVisible();
   await controls.locator('button.stop').click();
@@ -525,4 +594,68 @@ test('a breakpoint stops every node, or narrowed by its menu, the one on show', 
   ]);
   await page.keyboard.press('Escape');
   expect(await stopsIn()).toEqual([]);
+});
+
+test('a guest written in Zig stops and steps, its variables as Zig writes them', async ({
+  page,
+}) => {
+  const zigText = readFileSync(
+    new URL('../../../test-fixtures/test-components/guests/zig-walk/src/walk.zig', import.meta.url),
+    'utf8',
+  );
+  const zigMark = (name: string) =>
+    zigText.split('\n').findIndex((line) => line.endsWith(`// mark: ${name}`)) + 1;
+  await page.goto('/?graph=c-lines&debug');
+  await expect(page.locator('#status')).toHaveClass(/ready/, { timeout: 30_000 });
+  const canvas = page.locator('witgraph-canvas');
+  const source = page.locator('witgraph-source');
+  const controls = page.locator('witgraph-controls');
+  const variables = source.locator('.variables');
+  const current = source.locator('.row.current');
+  await canvas.locator('[data-node-id="zig"]').click();
+  await expect(source.locator('select.file option')).toHaveText(
+    ['zig-walk/src/scale.zig', 'zig-walk/src/walk.zig'],
+    { useInnerText: true },
+  );
+  await source.locator('select.file').selectOption({ label: 'zig-walk/src/walk.zig' });
+
+  const first = source.locator(`.row[data-line="${zigMark('walk-first')}"]`);
+  await expect(first).toContainText('const a = add(x, 1);');
+  await first.locator('.gutter').click();
+  await controls.locator('button.run').click();
+  await expect(current).toHaveAttribute('data-line', String(zigMark('walk-first')));
+  await expect(source.locator('.where')).toHaveText(
+    `Stopped at line ${zigMark('walk-first')} of walk.zig in zig`,
+  );
+  // What the C guest made of what the Rust one made of 5.
+  await expect(variables.locator('[data-path="x"]')).toContainText('24');
+  await expect(variables.locator('[data-path="x"]')).toContainText('u32');
+  await page.keyboard.press('F11');
+  await expect(current).toHaveAttribute('data-line', String(zigMark('add-body')));
+  await expect(source.locator('.frames .frame').first()).toContainText('walk.add');
+  await first.locator('.gutter').click();
+
+  await source.locator(`.row[data-line="${zigMark('kinds-end')}"] .gutter`).click();
+  await page.keyboard.press('F5');
+  await expect(current).toHaveAttribute('data-line', String(zigMark('kinds-end')));
+  for (const [path, shown] of [
+    ['text', '"hello"'],
+    ['slice', '.{ 10, 20, 30 }'],
+    ['some', '7'],
+    ['none', 'null'],
+    ['shape', '.{ .rect = .{ .w = 4, .h = 5 } }'],
+  ]) {
+    await expect(variables.locator(`[data-path="${path}"]`)).toContainText(shown);
+  }
+  await expect(variables.locator('[data-path="text"]')).toContainText('[]const u8');
+
+  // In its second file, which the graph runs.
+  await source.locator(`.row[data-line="${zigMark('kinds-end')}"] .gutter`).click();
+  await source.locator('select.file').selectOption({ label: 'zig-walk/src/scale.zig' });
+  const scaleRow = source.locator('.row', { hasText: 'mark: scale-add' });
+  await scaleRow.locator('.gutter').click();
+  await page.keyboard.press('F5');
+  await expect(current).toContainText('mark: scale-add');
+  await expect(source.locator('.where')).toContainText('of scale.zig in zig');
+  await controls.locator('button.stop').click();
 });

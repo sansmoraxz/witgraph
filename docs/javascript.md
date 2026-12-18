@@ -206,7 +206,10 @@ step stays with its guest: others run on past their probes.
   with `value` on one line and `children` to look into, read as the guest stopped since it
   cannot be asked later. They are those in scope at that line of the innermost function: its
   callers' locals are out of reach from outside them. Rust's `String`, `Vec`, slices, enums and
-  `Option` read as their source would write them, and anything else field by field. Text, lists
+  `Option` read as their source would write them, and so do C's structs, unions, arrays, enums,
+  `char`s and `char *` strings (`{ .x = 3, .y = 2.5 }`, `const char *`) and Zig's structs,
+  slices, optionals, tagged unions and `[]const u8` strings, by the language the debug info
+  names; anything else field by field. Text, lists
   and nesting are cut off past a limit. A function's parameters hold nonsense on its opening line,
   before it has stored them, so a step goes past that line, though a breakpoint set on it stops
   there. Optimizing leaves few variables to read: at `opt-level = 0` you get them all, and above

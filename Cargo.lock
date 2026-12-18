@@ -2411,6 +2411,7 @@ name = "test-components"
 version = "0.1.0"
 dependencies = [
  "wit-component",
+ "wit-parser",
 ]
 
 [[package]]
