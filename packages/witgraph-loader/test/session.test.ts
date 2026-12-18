@@ -8,7 +8,6 @@ import { readdir, readFile, stat } from 'node:fs/promises';
 import { afterEach, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse } from '@bytecodealliance/jco';
-import { transpile } from '@bytecodealliance/jco/component';
 import { monotonicClock } from '@bytecodealliance/preview3-shim/clocks';
 
 import {
@@ -16,7 +15,6 @@ import {
   type ComponentSource,
   camelCase,
   type FutureItem,
-  fastListLift,
   jsName,
   Session,
   type SessionOptions,
@@ -1245,23 +1243,6 @@ test('a Value is passed on as its producer returned it, and compared without con
   await session.settle();
   assert.deepEqual(runs, ['source', 'a', 'sink']);
   assert.equal((session.graph.readOutput('a', 'blob') as Uint8Array)[0], 8);
-});
-
-test('the list loop jco generates is there to be replaced', async () => {
-  // jco lifts a list a guest returns an element at a time; the loader
-  // copies a list of numbers at once instead. A jco that generates its
-  // loop otherwise leaves it alone, and this fails, so the copy is redone.
-  const { bytes } = await guestSource('blob-relay');
-  const { files } = await transpile(bytes, {
-    name: 'node',
-    instantiation: { tag: 'async' },
-    noTypescript: true,
-  });
-  const source = new TextDecoder().decode(
-    (files as [string, Uint8Array][]).find(([name]) => name.endsWith('.js'))![1],
-  );
-  assert.notEqual(fastListLift(source), source);
-  assert.equal(fastListLift('nothing to replace'), 'nothing to replace');
 });
 
 /** Whether the scheduler's module has a 64-bit memory (`pnpm build:wasm64`). */

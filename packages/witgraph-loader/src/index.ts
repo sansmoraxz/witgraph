@@ -207,20 +207,20 @@ function sameWasm(a: Wasm | undefined, b: Wasm | undefined): boolean {
 /** What the built-in `fatal` throws; the scheduler turns it into a fatal fault. */
 class FatalError extends Error {
   witgraphFatal = true;
+  witgraphNode: string;
+  constructor(message: string, node: string) {
+    super(message);
+    this.witgraphNode = node;
+  }
 }
-
-/** The built-in `witgraph:runtime/host`. */
-const host = {
-  fatal: (message: string): never => {
-    throw new FatalError(message);
-  },
-};
 
 /** A transpiled component: instantiate it as often as it is a node. */
 interface Transpiled {
   instantiate: (
     getCoreModule: (path: string) => Promise<WebAssembly.Module>,
     imports: Record<string, object>,
+    instantiateCore?: undefined,
+    options?: { onTrap?: (error: unknown) => void },
   ) => Promise<Record<string, any>>;
   modules: Map<string, Promise<WebAssembly.Module>>;
   /** Its imports, as jco names them. */
@@ -330,6 +330,12 @@ export class Session {
   #trapped: { broken?: Error } = {};
   /** What fails each tick still running, should the scheduler trap. */
   #ticking = new Set<(error: Error) => void>();
+  /** Each node's island index, for routing background-task faults. */
+  #island: Map<string, number>;
+  /** Active guest `run` calls, by node, with a rejecter for background-task faults. */
+  #inFlight = new Map<string, (error: unknown) => void>();
+  /** A background-task fault recorded for an island before its next `run` started. */
+  #islandFault = new Map<number, unknown>();
   /** Every session not yet disposed: a trap breaks them all. */
   static #live = new Set<Session>();
   static #watching = false;
@@ -338,12 +344,17 @@ export class Session {
     graph: WebGraph,
     options: SessionOptions,
     components: Map<string, NodeComponent>,
+    islands: string[][],
   ) {
     this.graph = watchTraps(graph, this.#trapped);
     Session.#live.add(this);
     Session.#watchUncaught();
     this.#options = options;
     this.#components = components;
+    this.#island = new Map();
+    for (const [index, members] of islands.entries()) {
+      for (const node of members) this.#island.set(node, index);
+    }
     // The contracts the graph was loaded with: lowered once, by `WebGraph.load`.
     this.contracts = new Map(
       [...components.keys()].map((node) => [node, graph.contract(node) as Contract]),
@@ -372,7 +383,8 @@ export class Session {
       // `components`, or, for a node whose links apply, that entry composed
       // with its providers (`bytes`). Nodes running the same bytes share a
       // transpile.
-      const nodes: string[] = (web.islands() as string[][]).flat();
+      const islands = web.islands() as string[][];
+      const nodes: string[] = islands.flat();
       const entries = new Map<string, Promise<Transpiled>>();
       const transpiled = nodes.map((node) => {
         const { index, sha256, bytes } = web.component(node) as {
@@ -397,7 +409,7 @@ export class Session {
           imports: entry.imports.map((name, j) => [name, capabilities[j]]),
         });
       }
-      session = new Session(web, options, components);
+      session = new Session(web, options, components, islands);
       await Promise.all(nodes.map((node) => live().#instantiate(node)));
       return session;
     } catch (error) {
@@ -422,6 +434,8 @@ export class Session {
     Session.#live.delete(this);
     for (const node of [...this.#streams.keys()]) this.#close(node);
     this.#instances.clear();
+    this.#inFlight.clear();
+    this.#islandFault.clear();
     // A graph the scheduler trapped in is still held by the call that
     // trapped: freeing it throws. Its memory stays with the module.
     if (!this.#trapped.broken) this.graph.free();
@@ -511,6 +525,32 @@ export class Session {
     for (const node of nodes) {
       this.#epoch.set(node, (this.#epoch.get(node) ?? 0) + 1);
       this.#close(node);
+      const island = this.#island.get(node);
+      if (island !== undefined) this.#islandFault.delete(island);
+    }
+  }
+
+  /**
+   * Propagates a fault from a node's background task (spawned after its `run`
+   * returned) to any active `run` in the same island, or remembers it for the
+   * island's next `run`.
+   */
+  #failIsland(culprit: string, error: unknown): void {
+    const island = this.#island.get(culprit);
+    if (island === undefined) return;
+    if (error && typeof error === 'object' && !('witgraphNode' in error)) {
+      try {
+        (error as { witgraphNode?: string }).witgraphNode = culprit;
+      } catch {}
+    }
+    let delivered = false;
+    for (const [node, reject] of [...this.#inFlight]) {
+      if (this.#island.get(node) !== island) continue;
+      delivered = true;
+      reject(error);
+    }
+    if (!delivered && !this.#islandFault.has(island)) {
+      this.#islandFault.set(island, error);
     }
   }
 
@@ -533,10 +573,27 @@ export class Session {
     if (this.#mocked(node)) return;
     const epoch = this.#epoch.get(node) ?? 0;
     const { transpiled, imports } = this.#components.get(node)!;
+    let instantiating = true;
+    const nodeHost = {
+      fatal: (message: string): never => {
+        const error = new FatalError(message, node);
+        // When called from a task spawned after `run` returned, jco's
+        // background driver loop swallows it; fail the island directly.
+        if (
+          !instantiating &&
+          !this.#disposed &&
+          (this.#epoch.get(node) ?? 0) === epoch &&
+          !this.#inFlight.has(node)
+        ) {
+          this.#failIsland(node, error);
+        }
+        throw error;
+      },
+    };
     const provided: Record<string, object> = {};
     for (const [name, capability] of imports) {
       const implementation =
-        capability === null ? host : this.#options.capabilities?.(node, capability);
+        capability === null ? nodeHost : this.#options.capabilities?.(node, capability);
       if (!implementation) {
         const what = capability!.implements
           ? `\`${capability!.interface}\` (\`${capability!.implements}\`)`
@@ -546,11 +603,32 @@ export class Session {
       provided[name] = implementation;
     }
     const getCoreModule = (path: string) => transpiled.modules.get(path)!;
-    const instance = await transpiled.instantiate(getCoreModule, provided);
+    let instance: Record<string, any> | undefined;
+    try {
+      instance = await transpiled.instantiate(getCoreModule, provided, undefined, {
+        onTrap: (error: unknown) => {
+          // A `run` call the trap ends rejects first; if none is in flight,
+          // a spawned background task trapped after `run` returned.
+          setTimeout(() => {
+            if (
+              !this.#disposed &&
+              (this.#epoch.get(node) ?? 0) === epoch &&
+              this.#instances.get(node) === instance &&
+              !this.#inFlight.has(node)
+            ) {
+              this.#failIsland(node, error);
+            }
+          }, 0);
+        },
+      });
+    } finally {
+      instantiating = false;
+    }
     // An instance whose generation was abandoned meanwhile is nobody's: a
     // newer rebuild may already have run on its own.
-    if (!this.#disposed && (this.#epoch.get(node) ?? 0) === epoch)
+    if (!this.#disposed && (this.#epoch.get(node) ?? 0) === epoch) {
       this.#instances.set(node, instance);
+    }
   }
 
   /** One call of a node's `run`, with the hooks around it. */
@@ -563,11 +641,30 @@ export class Session {
     const options = this.#options;
     await options.beforeRun?.(node, inputs);
     if (abandoned()) throw new Error(`the run of \`${node}\` was abandoned`);
+    const island = this.#island.get(node);
+    if (island !== undefined && this.#islandFault.has(island)) {
+      const fault = this.#islandFault.get(island);
+      this.#islandFault.delete(island);
+      throw fault;
+    }
     // Hooks and mocks are called as methods of their objects.
-    const outputs: PortValues =
-      (this.#mocked(node)
-        ? await options.mocks![node](inputs)
-        : await nodeExport(this.#instances.get(node)!).run(inputs)) ?? {};
+    let outputs: PortValues;
+    if (this.#mocked(node)) {
+      outputs = (await options.mocks![node](inputs)) ?? {};
+    } else {
+      let rejectRun!: (error: unknown) => void;
+      const backgroundFault = new Promise<never>((_, reject) => {
+        rejectRun = reject;
+      });
+      this.#inFlight.set(node, rejectRun);
+      try {
+        const call = Promise.resolve(nodeExport(this.#instances.get(node)!).run(inputs));
+        call.catch(() => {});
+        outputs = (await Promise.race([call, backgroundFault])) ?? {};
+      } finally {
+        if (this.#inFlight.get(node) === rejectRun) this.#inFlight.delete(node);
+      }
+    }
     if (abandoned()) {
       // Nothing reads what an abandoned run returns: its streams' writers
       // stop now, rather than run on for nobody.
@@ -808,47 +905,16 @@ async function transpileComponent(id: string, bytes: Uint8Array): Promise<Transp
     noTypescript: true,
   });
   const modules = new Map<string, Promise<WebAssembly.Module>>();
-  let source: string | undefined;
+  let source: Uint8Array | undefined;
   // jco makes each file's bytes itself, over an `ArrayBuffer`.
   for (const [name, contents] of files as [string, Uint8Array<ArrayBuffer>][]) {
     if (name.endsWith('.wasm')) modules.set(name, WebAssembly.compile(contents));
-    else if (name.endsWith('.js')) source = new TextDecoder().decode(contents);
+    else if (name.endsWith('.js')) source = contents;
   }
   if (source === undefined) throw new Error(`\`${id}\` transpiled to no JavaScript`);
-  source = fastListLift(source);
-  const url = `data:text/javascript;base64,${base64(new TextEncoder().encode(source))}`;
+  const url = `data:text/javascript;base64,${base64(source)}`;
   const { instantiate } = await import(/* @vite-ignore */ url);
   return { instantiate, modules, imports };
-}
-
-/**
- * The loop with which jco lifts every element of a list a guest returns,
- * one call (and one `DataView`) per element: a `list<u8>` of a few
- * megabytes takes seconds. A list of numbers is its elements' bytes as
- * they are in linear memory, so it is lifted here in one copy instead, with
- * the same effect on jco's lifting context; anything else (a list too long
- * for the storage left, which jco reports) goes through jco's loop.
- */
-const LIST_LOOP = `        ctx.storagePtr = dataPtr;
-        const val = [];
-        for (var i = 0; i < len; i++) {`;
-const LIST_COPY = `        if (
-          typedArray !== undefined &&
-          elemSize32 === typedArray.BYTES_PER_ELEMENT &&
-          (ctx.storageLen === undefined || ctx.storageLen >= len * elemSize32)
-        ) {
-          const end = dataPtr + len * elemSize32;
-          const copied = new typedArray(ctx.memory.buffer.slice(dataPtr, end));
-          ctx.storagePtr = originalPtr !== null ? originalPtr : end;
-          if (originalLen !== null) ctx.storageLen = originalLen;
-          else if (ctx.storageLen !== undefined) ctx.storageLen -= len * elemSize32;
-          return [copied, ctx];
-        }
-`;
-
-/** `source`, jco's output, with {@link LIST_COPY} ahead of its list loop, if it has one. */
-export function fastListLift(source: string): string {
-  return source.includes(LIST_LOOP) ? source.replace(LIST_LOOP, LIST_COPY + LIST_LOOP) : source;
 }
 
 function base64(bytes: Uint8Array): string {
