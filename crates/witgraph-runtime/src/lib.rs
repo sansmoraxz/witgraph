@@ -64,4 +64,5 @@ pub use witgraph_sched::{
     FaultReport, IslandSnapshot, NodeFault, NodePhase, NodeState, Perf, PortValues, RuntimeError,
     RuntimeMode, Snapshot, SnapshotError, TickResult, Trace, TraceEvent,
 };
+pub use witgraph_wit::Artifact;
 pub use {wasmtime, witgraph_ir, witgraph_sched};

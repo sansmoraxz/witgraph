@@ -1,4 +1,4 @@
-export { EditorController } from './controller/editor-controller.ts';
+export { type CatalogEntry, EditorController } from './controller/editor-controller.ts';
 export type {
   BreakpointState,
   CapabilityInfo,

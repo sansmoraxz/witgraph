@@ -4,7 +4,6 @@
 //! Handle ports: nodes passing tensors the host keeps (`test:data`), over
 //! a CPU-backed provider.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,9 +14,7 @@ use test_components::{
 };
 use wasmtime::StoreContextMut;
 use wasmtime::component::{ComponentType, Lift, Linker, Lower, ResourceDynamic};
-use witgraph_ir::{
-    Capability, ComponentContract, ComponentRef, Graph, GraphBuilder, NodeId, PortRef,
-};
+use witgraph_ir::{Capability, ContractId, Graph, GraphBuilder, NodeId, PortRef};
 use witgraph_runtime::shared::link_resource;
 use witgraph_runtime::{
     CapabilityPlugin, IslandData, LoadError, NodeFault, Perf, PluginData, Plugins, RuntimeConfig,
@@ -225,23 +222,11 @@ impl CapabilityPlugin for Tensors {
     }
 }
 
-fn contract(guest: Guest) -> ComponentContract {
-    let mut contracts = witgraph_wit::load_components(guest.wit).expect("guest WIT lowers");
-    contracts.remove(0)
-}
-
-struct Kit {
-    contracts: Vec<ComponentContract>,
-    wasm: HashMap<ComponentRef, &'static [u8]>,
-}
+struct Kit(test_components::Kit);
 
 impl Kit {
     fn new() -> Self {
-        let mut kit = Kit {
-            contracts: Vec::new(),
-            wasm: HashMap::new(),
-        };
-        for guest in [
+        Self(test_components::Kit::new(&[
             TENSOR_SOURCE,
             TENSOR_INVERT,
             TENSOR_COPY_INVERT,
@@ -254,18 +239,11 @@ impl Kit {
             TENSOR_STREAM_SINK,
             TENSOR_FUTURE_SOURCE,
             TENSOR_FUTURE_SINK,
-        ] {
-            let c = contract(guest);
-            kit.wasm.insert(c.id.clone(), guest.wasm);
-            kit.contracts.push(c);
-        }
-        kit
+        ]))
     }
 
     fn builder(&self) -> GraphBuilder {
-        self.contracts
-            .iter()
-            .fold(Graph::builder("tensors"), |b, c| b.add_component(c))
+        self.0.builder("tensors")
     }
 
     async fn load(
@@ -274,14 +252,14 @@ impl Kit {
         config: RuntimeConfig,
         shares: bool,
     ) -> Result<RuntimeGraph<Perf, Plugins>, LoadError> {
-        let compiled = graph.compile(&self.contracts).expect("graph compiles");
+        let compiled = graph.compile(&self.0.contracts).expect("graph compiles");
         let plugins = Plugins::new().with(Tensors { shares }).unwrap();
-        RuntimeGraph::load_with_host(compiled, &self.wasm, config, Perf, plugins).await
+        RuntimeGraph::load_with_host(compiled, &self.0.artifacts(), config, Perf, plugins).await
     }
 }
 
-fn of(guest: Guest) -> ComponentRef {
-    contract(guest).id
+fn of(guest: Guest) -> ContractId {
+    guest.id()
 }
 
 async fn settle(rt: &mut RuntimeGraph<Perf, Plugins>) {
@@ -613,8 +591,8 @@ fn stream_chain(kit: &Kit) -> Graph {
 
 #[test]
 fn stream_and_future_ports_carry_a_resource() {
-    let handle = |guest, port: &str, inputs: bool| {
-        let c = contract(guest);
+    let handle = |guest: test_components::Guest, port: &str, inputs: bool| {
+        let c = guest.contract();
         let ports = if inputs { c.inputs } else { c.outputs };
         let port = ports.into_iter().find(|p| p.name == port.into()).unwrap();
         (

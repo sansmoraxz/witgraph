@@ -35,6 +35,8 @@
 //! iterable, a thenable) and is handed to its reader untouched.
 
 #[cfg(target_family = "wasm")]
+mod component;
+#[cfg(target_family = "wasm")]
 mod executor;
 #[cfg(target_family = "wasm")]
 mod graph;
@@ -46,4 +48,6 @@ mod live;
 mod value;
 
 #[cfg(target_family = "wasm")]
-pub use graph::{WebGraph, describe_component, js_name};
+pub use component::{describe_component, encode_wit};
+#[cfg(target_family = "wasm")]
+pub use graph::{WebGraph, js_name};

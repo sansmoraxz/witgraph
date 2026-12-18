@@ -55,70 +55,24 @@ catalog.controller = controller;
 
 // -- Component references -----------------------------------------------------
 
-const relayRef = {
-  package: { namespace: 'test', name: 'relay', version: '0.1.0' },
-  world: 'relay',
-};
+const guestRef = (name: string) => ({
+  component: name,
+  world: `test:${name}/${name}@0.1.0`,
+});
 
-const streamProducerRef = {
-  package: { namespace: 'test', name: 'stream-producer', version: '0.1.0' },
-  world: 'stream-producer',
-};
-
-const streamConsumerRef = {
-  package: { namespace: 'test', name: 'stream-consumer', version: '0.1.0' },
-  world: 'stream-consumer',
-};
-
-const futureWriterRef = {
-  package: { namespace: 'test', name: 'future-writer', version: '0.1.0' },
-  world: 'future-writer',
-};
-
-const futureReaderRef = {
-  package: { namespace: 'test', name: 'future-reader', version: '0.1.0' },
-  world: 'future-reader',
-};
-
-const configurableRef = {
-  package: { namespace: 'test', name: 'configurable', version: '0.1.0' },
-  world: 'configurable',
-};
-
-const calcRef = {
-  package: { namespace: 'test', name: 'calc', version: '0.1.0' },
-  world: 'calc',
-};
-
-const mqttNodeRef = {
-  package: { namespace: 'test', name: 'mqtt-node', version: '0.1.0' },
-  world: 'mqtt-node',
-};
-
-const bytesConsumerRef = {
-  package: { namespace: 'test', name: 'bytes-consumer', version: '0.1.0' },
-  world: 'bytes-consumer',
-};
-
-const videoSourceRef = {
-  package: { namespace: 'test', name: 'video-source', version: '0.1.0' },
-  world: 'video-source',
-};
-
-const frameGrayscaleRef = {
-  package: { namespace: 'test', name: 'frame-grayscale', version: '0.1.0' },
-  world: 'frame-grayscale',
-};
-
-const frameInvertRef = {
-  package: { namespace: 'test', name: 'frame-invert', version: '0.1.0' },
-  world: 'frame-invert',
-};
-
-const videoSinkRef = {
-  package: { namespace: 'test', name: 'video-sink', version: '0.1.0' },
-  world: 'video-sink',
-};
+const relayRef = guestRef('relay');
+const streamProducerRef = guestRef('stream-producer');
+const streamConsumerRef = guestRef('stream-consumer');
+const futureWriterRef = guestRef('future-writer');
+const futureReaderRef = guestRef('future-reader');
+const configurableRef = guestRef('configurable');
+const calcRef = guestRef('calc');
+const mqttNodeRef = guestRef('mqtt-node');
+const bytesConsumerRef = guestRef('bytes-consumer');
+const videoSourceRef = guestRef('video-source');
+const frameGrayscaleRef = guestRef('frame-grayscale');
+const frameInvertRef = guestRef('frame-invert');
+const videoSinkRef = guestRef('video-sink');
 
 // -- Graph definitions --------------------------------------------------------
 
@@ -152,10 +106,9 @@ const GUESTS = [
   'camera-source',
 ];
 
-const allComponents = GUESTS.map((guest) => ({
-  package: { namespace: 'test', name: guest, version: '0.1.0' },
-  world: guest,
-}));
+const allComponents: Record<string, string> = Object.fromEntries(
+  GUESTS.map((guest) => [guest, guest]),
+);
 
 const portKinds: GraphJson = {
   metadata: {
@@ -168,48 +121,48 @@ const portKinds: GraphJson = {
     // Value chain island
     {
       id: 'relay-a',
-      component: relayRef,
+      ...relayRef,
       label: 'Relay A',
       attrs: { 'inject.in': '0', 'inject.add': '1' },
     },
-    { id: 'relay-b', component: relayRef, label: 'Relay B', attrs: { 'inject.add': '0' } },
-    { id: 'relay-c', component: relayRef, label: 'Relay C', attrs: { 'inject.add': '0' } },
+    { id: 'relay-b', ...relayRef, label: 'Relay B', attrs: { 'inject.add': '0' } },
+    { id: 'relay-c', ...relayRef, label: 'Relay C', attrs: { 'inject.add': '0' } },
     // Stream island
     {
       id: 'producer',
-      component: streamProducerRef,
+      ...streamProducerRef,
       label: 'Producer',
       attrs: { 'inject.burst-size': '5' },
     },
-    { id: 'consumer', component: streamConsumerRef, label: 'Consumer' },
+    { id: 'consumer', ...streamConsumerRef, label: 'Consumer' },
     // Future island
-    { id: 'writer', component: futureWriterRef, label: 'Future Writer' },
-    { id: 'reader', component: futureReaderRef, label: 'Future Reader' },
+    { id: 'writer', ...futureWriterRef, label: 'Future Writer' },
+    { id: 'reader', ...futureReaderRef, label: 'Future Reader' },
     // Display relay
-    { id: 'display', component: relayRef, label: 'Display', attrs: { 'inject.add': '0' } },
+    { id: 'display', ...relayRef, label: 'Display', attrs: { 'inject.add': '0' } },
     // Configurable node (pure — no external capabilities)
     {
       id: 'configurable',
-      component: configurableRef,
+      ...configurableRef,
       label: 'Configurable',
       attrs: { 'inject.rate': '3', 'inject.gain': '2.5' },
     },
     // Calc node (imports test:math/ops — satisfied by JS capabilities callback)
-    { id: 'calc', component: calcRef, label: 'Calc (ext caps)', attrs: { 'inject.x': '5' } },
+    { id: 'calc', ...calcRef, label: 'Calc (ext caps)', attrs: { 'inject.x': '5' } },
     // MQTT node (imports test:mqtt/source — satisfied by JS capabilities callback)
-    { id: 'mqtt', component: mqttNodeRef, label: 'MQTT Sensor' },
+    { id: 'mqtt', ...mqttNodeRef, label: 'MQTT Sensor' },
     // Bytes consumer (receives mqtt stream)
-    { id: 'mqtt-sink', component: bytesConsumerRef, label: 'Msg Counter' },
+    { id: 'mqtt-sink', ...bytesConsumerRef, label: 'Msg Counter' },
     // Video island: frames streamed through a filter, each node previewing them
     {
       id: 'camera',
-      component: videoSourceRef,
+      ...videoSourceRef,
       label: 'Camera',
       attrs: { 'inject.fps': '20' },
     },
-    { id: 'grayscale', component: frameGrayscaleRef, label: 'Grayscale' },
-    { id: 'invert', component: frameInvertRef, label: 'Invert' },
-    { id: 'video-sink', component: videoSinkRef, label: 'Frame Sink' },
+    { id: 'grayscale', ...frameGrayscaleRef, label: 'Grayscale' },
+    { id: 'invert', ...frameInvertRef, label: 'Invert' },
+    { id: 'video-sink', ...videoSinkRef, label: 'Frame Sink' },
   ],
   connections: [
     {
@@ -259,9 +212,9 @@ const portKinds: GraphJson = {
 };
 
 /**
- * Two cameras streaming frames through image filters. Each component names
- * the viewer for its `frames` output in a `witgraph-viewer` custom section,
- * so every node but the sinks previews its frames as they stream.
+ * Two cameras streaming frames through image filters. Each component's node
+ * manifest names the viewer for its `frames` output, so every node but the
+ * sinks previews its frames as they stream.
  */
 const video: GraphJson = {
   metadata: {
@@ -272,21 +225,21 @@ const video: GraphJson = {
   nodes: [
     {
       id: 'camera',
-      component: videoSourceRef,
+      ...videoSourceRef,
       label: 'Camera',
       attrs: { 'inject.fps': '15' },
     },
-    { id: 'gray', component: frameGrayscaleRef, label: 'Grayscale' },
-    { id: 'gray-invert', component: frameInvertRef, label: 'Invert' },
-    { id: 'gray-sink', component: videoSinkRef, label: 'Sink' },
+    { id: 'gray', ...frameGrayscaleRef, label: 'Grayscale' },
+    { id: 'gray-invert', ...frameInvertRef, label: 'Invert' },
+    { id: 'gray-sink', ...videoSinkRef, label: 'Sink' },
     {
       id: 'camera-b',
-      component: videoSourceRef,
+      ...videoSourceRef,
       label: 'Camera B',
       attrs: { 'inject.fps': '10' },
     },
-    { id: 'invert', component: frameInvertRef, label: 'Invert' },
-    { id: 'sink', component: videoSinkRef, label: 'Sink' },
+    { id: 'invert', ...frameInvertRef, label: 'Invert' },
+    { id: 'sink', ...videoSinkRef, label: 'Sink' },
   ],
   connections: [
     {
@@ -318,10 +271,8 @@ const video: GraphJson = {
 };
 
 /** The edge node of an accelerator: WebGPU's runs its own shaders on it. */
-const edgeDetectRef = (accelerator: string) => {
-  const name = accelerator === 'WebGPU' ? 'edge-detect-webgpu' : 'edge-detect';
-  return { package: { namespace: 'test', name, version: '0.1.0' }, world: name };
-};
+const edgeDetectRef = (accelerator: string) =>
+  guestRef(accelerator === 'WebGPU' ? 'edge-detect-webgpu' : 'edge-detect');
 
 /**
  * A camera's frames through edge detection: a small convolutional network
@@ -338,9 +289,9 @@ function edgeGraph(accelerator: string): GraphJson {
     },
     components: allComponents,
     nodes: [
-      { id: 'camera', component: videoSourceRef, label: 'Camera', attrs: { 'inject.fps': '15' } },
-      { id: 'edges', component: edgeDetectRef(accelerator), label: `Edges (${accelerator})` },
-      { id: 'sink', component: videoSinkRef, label: 'Sink' },
+      { id: 'camera', ...videoSourceRef, label: 'Camera', attrs: { 'inject.fps': '15' } },
+      { id: 'edges', ...edgeDetectRef(accelerator), label: `Edges (${accelerator})` },
+      { id: 'sink', ...videoSinkRef, label: 'Sink' },
     ],
     connections: [
       {
@@ -357,11 +308,6 @@ function edgeGraph(accelerator: string): GraphJson {
   };
 }
 
-const tensorRef = (name: string) => ({
-  package: { namespace: 'test', name, version: '0.1.0' },
-  world: name,
-});
-
 /**
  * Tensors that stay where `where` keeps them: an image made once, its
  * edges found and inverted there, and the result summed. Nodes pass only
@@ -375,10 +321,10 @@ function tensorGraph(where: string): GraphJson {
     },
     components: allComponents,
     nodes: [
-      { id: 'image', component: tensorRef('tensor-source'), label: 'Image' },
-      { id: 'edges', component: tensorRef('tensor-edge'), label: `Edges (${where})` },
-      { id: 'invert', component: tensorRef('tensor-invert'), label: 'Invert' },
-      { id: 'sum', component: tensorRef('tensor-sink'), label: 'Sum' },
+      { id: 'image', ...guestRef('tensor-source'), label: 'Image' },
+      { id: 'edges', ...guestRef('tensor-edge'), label: `Edges (${where})` },
+      { id: 'invert', ...guestRef('tensor-invert'), label: 'Invert' },
+      { id: 'sum', ...guestRef('tensor-sink'), label: 'Sum' },
     ],
     connections: [
       {
@@ -413,12 +359,12 @@ function cameraGraph(where: string): GraphJson {
     },
     components: allComponents,
     nodes: [
-      { id: 'camera', component: tensorRef('camera-source'), label: 'Camera' },
-      { id: 'edges', component: tensorRef('tensor-stream-edge'), label: `Edges (${where})` },
-      { id: 'invert', component: tensorRef('tensor-stream-invert'), label: 'Invert' },
+      { id: 'camera', ...guestRef('camera-source'), label: 'Camera' },
+      { id: 'edges', ...guestRef('tensor-stream-edge'), label: `Edges (${where})` },
+      { id: 'invert', ...guestRef('tensor-stream-invert'), label: 'Invert' },
       {
         id: 'sink',
-        component: tensorRef('tensor-stream-sink'),
+        ...guestRef('tensor-stream-sink'),
         label: 'Sink',
         attrs: { 'inject.read-last': 'true' },
       },
@@ -558,12 +504,20 @@ function capabilities(node: string, capability: Capability): object | undefined 
 
 // -- Load and display ---------------------------------------------------------
 
-async function fetchWasm(name: string): Promise<Uint8Array> {
-  const url = new URL(`../components/${name}.wasm`, import.meta.url);
-  const resp = await fetch(url);
-  if (!resp.ok)
-    throw new Error(`Could not fetch ${name}.wasm (${resp.status}). Run \`pnpm setup\`.`);
-  return new Uint8Array(await resp.arrayBuffer());
+/** A guest's node manifest and WIT, beside its bytes. */
+async function fetchGuest(name: string): Promise<ComponentSource> {
+  const fetched = async (file: string) => {
+    const url = new URL(/* @vite-ignore */ `../components/${file}`, import.meta.url);
+    const resp = await fetch(url);
+    if (!resp.ok || (resp.headers.get('content-type') ?? '').includes('html')) {
+      throw new Error(`Could not fetch ${url.pathname} (${resp.status}). Run \`pnpm setup\`.`);
+    }
+    return resp;
+  };
+  const manifest = await (await fetched(`${name}.node.json`)).json();
+  const wit = new Uint8Array(await (await fetched(`${name}.wit.wasm`)).arrayBuffer());
+  const bytes = new Uint8Array(await (await fetched(`${name}.wasm`)).arrayBuffer());
+  return { name, manifest, wit, bytes };
 }
 
 /** The demo the page's `?graph=` names, the port kinds one by default. */
@@ -596,12 +550,7 @@ async function loadDemo(): Promise<void> {
       tensorImport = tensors(tensorBackend);
       cameraImport = camera(tensorBackend, tensorImport.Tensor);
     }
-    const components: ComponentSource[] = await Promise.all(
-      GUESTS.map(async (guest) => ({
-        id: `test:${guest}/${guest}@0.1.0`,
-        bytes: await fetchWasm(guest),
-      })),
-    );
+    const components: ComponentSource[] = await Promise.all(GUESTS.map(fetchGuest));
 
     statusEl.textContent = 'Loading graph (initialising runtime, transpiling components)...';
 

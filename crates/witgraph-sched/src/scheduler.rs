@@ -90,7 +90,7 @@ use std::task::Waker;
 
 use futures::channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use witgraph_ir::{
-    CompiledGraph, ComponentRef, Connection, ConnectionId, Link, NodeId, PortDirection, PortName,
+    CompiledGraph, Connection, ConnectionId, ContractId, Link, NodeId, PortDirection, PortName,
     PortRef, ResourceId,
 };
 
@@ -186,7 +186,7 @@ pub struct Scheduler<M: RuntimeMode, X: Executor> {
     /// wiring.
     pub(crate) connections: Vec<Connection>,
     /// Each node's resolved component: how snapshots name the nodes.
-    pub(crate) components: BTreeMap<NodeId, ComponentRef>,
+    pub(crate) components: BTreeMap<NodeId, ContractId>,
     /// The graph's links, sorted by id: how snapshots name what is
     /// composed into the nodes.
     pub(crate) links: Vec<Link>,

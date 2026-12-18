@@ -4,8 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use witgraph_ir::{
-    ComponentRef, Connection, ConnectionId, Link, NodeId, PortDirection, PortKind, PortName,
-    PortRef,
+    Connection, ConnectionId, ContractId, Link, NodeId, PortDirection, PortKind, PortName, PortRef,
 };
 
 use crate::error::RuntimeError;
@@ -41,9 +40,9 @@ pub type PortValues = BTreeMap<NodeId, BTreeMap<PortName, String>>;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
-    /// Each node's resolved component (id and content hash). A snapshot
-    /// restores only onto a graph with exactly these nodes and components.
-    pub nodes: BTreeMap<NodeId, ComponentRef>,
+    /// Each node's contract (its component and world). A snapshot restores
+    /// only onto a graph with exactly these nodes and contracts.
+    pub nodes: BTreeMap<NodeId, ContractId>,
     /// The graph's connections, sorted by id. A snapshot restores only onto
     /// a graph wired exactly the same way.
     pub connections: Vec<Connection>,

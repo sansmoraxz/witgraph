@@ -1,257 +1,304 @@
-//! Checking component bytes: that untrusted bytes can be decoded at all,
-//! and that a component implements a contract.
+//! Checking that component bytes are what their node manifest says: that
+//! they target a world of its WIT.
+//!
+//! Nothing about a node is read out of its bytes: its contract is its WIT
+//! world's. The bytes are only checked against that world, with
+//! wit-component's [`targets`], and the names they
+//! import read, so a host is asked only for what they use.
 
-use std::collections::{BTreeMap, BTreeSet};
+use wit_component::targets;
+use witgraph_ir::{Capability, WorldRef};
 
-use witgraph_ir::interface::semver_compatible;
-use witgraph_ir::{ComponentContract, PortDef};
+use crate::load::WitSource;
+use crate::lower::find_world;
 
-use crate::lower::Lowered;
-use crate::lower_component;
-
-/// Why component bytes do not implement a contract.
+/// Why component bytes do not target a world.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum VerifyError {
-    /// The bytes are not a valid component, or their WIT could not be
-    /// decoded or lowered into one node contract.
+    /// The bytes are not a valid component.
     #[error("{0}")]
     Bad(String),
-    /// The bytes implement another contract: the first difference.
-    #[error("{0}")]
-    Mismatch(String),
+    /// The WIT has no such world.
+    #[error("the WIT has no world `{0}`")]
+    NoWorld(Box<WorldRef>),
+    /// The bytes do not target the world: why.
+    #[error("the component does not target `{world}`: {message}")]
+    Mismatch {
+        /// The world.
+        world: Box<WorldRef>,
+        /// wit-component's reason.
+        message: String,
+    },
 }
 
-/// Validates untrusted bytes as a component, and rejects what wit-parser's
-/// decoder cannot represent: a type imported or exported (at any depth)
-/// that is not a value or resource type, a function named like an
-/// interface (`a:b/c`) rather than a plain or method name, a nested
-/// component, a core module, or an imported instance exported again.
-/// wit-parser panics on some of those, and `catch_unwind` cannot contain a
-/// panic where panics abort (on `wasm32`, or in a host built with
-/// `panic = "abort"`).
-pub fn check_decodable(bytes: &[u8]) -> Result<(), String> {
-    use wasmparser::component_types::{ComponentAnyTypeId, ComponentEntityType};
-    use wasmparser::names::{ComponentName, ComponentNameKind};
-    use wasmparser::{Parser, Payload, ValidPayload, Validator, WasmFeatures};
+/// The names a component imports, at its top level: interface ids (at the
+/// version it imports them, which wit-component may have merged a
+/// semver-compatible one into), labels, and bare functions' and resources'
+/// names; with, for a label, the interface it says it stands for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Imports(Vec<String>, Vec<Option<String>>);
 
-    fn check(
-        name: &str,
-        ty: &ComponentEntityType,
-        types: wasmparser::types::TypesRef<'_>,
-    ) -> Result<(), String> {
-        match ty {
-            // A function is a plain, constructor, method or static name.
-            ComponentEntityType::Func(_) => match ComponentName::new(name, 0)
-                .map(|n| matches!(n.kind(), ComponentNameKind::Plain(_)))
-            {
-                Ok(true) => Ok(()),
-                _ => Err(format!("function `{name}` has an interface's name")),
-            },
-            ComponentEntityType::Value(_) => Ok(()),
-            ComponentEntityType::Type { referenced, .. } => match referenced {
-                ComponentAnyTypeId::Defined(_) | ComponentAnyTypeId::Resource(_) => Ok(()),
-                _ => Err("it imports or exports a component, instance or function type".into()),
-            },
-            ComponentEntityType::Instance(id) => types[*id]
-                .exports
+impl Imports {
+    /// The names a component imports, read off its import section.
+    pub fn of(bytes: &[u8]) -> Result<Self, VerifyError> {
+        let bad = |e: wasmparser::BinaryReaderError| VerifyError::Bad(format!("{e:#}"));
+        let mut names = Vec::new();
+        let mut implements = Vec::new();
+        // Only the component's own imports: a nested component's or
+        // module's are its own. Each opens with a header and closes with an
+        // end of its own.
+        let mut depth = 0usize;
+        let mut component = false;
+        for payload in wasmparser::Parser::new(0).parse_all(bytes) {
+            match payload.map_err(bad)? {
+                wasmparser::Payload::Version { encoding, .. } => {
+                    if depth == 0 {
+                        component = encoding == wasmparser::Encoding::Component;
+                    }
+                    depth += 1;
+                }
+                wasmparser::Payload::End(_) => depth = depth.saturating_sub(1),
+                wasmparser::Payload::ComponentImportSection(section) if depth == 1 => {
+                    for import in section {
+                        let name = import.map_err(bad)?.name;
+                        names.push(name.name.to_string());
+                        implements.push(name.implements.map(str::to_string));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !component {
+            return Err(VerifyError::Bad("the bytes are not a component".into()));
+        }
+        Ok(Self(names, implements))
+    }
+
+    /// The names, in import order.
+    pub fn names(&self) -> &[String] {
+        &self.0
+    }
+
+    /// The name the component imports `import` (as a contract declares it)
+    /// under: itself, or the semver-compatible version wit-component merged
+    /// it into. `None` when the component does not import it.
+    pub fn imported_as(&self, import: &str) -> Option<&str> {
+        let bare = import
+            .strip_prefix("func:")
+            .or_else(|| import.strip_prefix("resource:"));
+        self.0
+            .iter()
+            .find(|name| *name == import || Some(name.as_str()) == bare)
+            .or_else(|| {
+                self.0
+                    .iter()
+                    .find(|name| witgraph_ir::interface::semver_compatible(name, import))
+            })
+            .map(String::as_str)
+    }
+
+    /// The capabilities of `declared` the component imports, as `declared`
+    /// names them, sorted by name: what a host is asked for. One the
+    /// component imports at a newer semver-compatible version is asked for
+    /// as declared (the linker resolves the newer import to it).
+    pub fn used(&self, declared: &[Capability]) -> Vec<Capability> {
+        let mut used: Vec<Capability> = Vec::new();
+        for name in &self.0 {
+            let found = declared
                 .iter()
-                .try_for_each(|(name, item)| check(name, &item.ty, types)),
-            ComponentEntityType::Component(_) => {
-                Err("it imports or exports a nested component".into())
-            }
-            ComponentEntityType::Module(_) => Err("it imports or exports a core module".into()),
-        }
-    }
-
-    // One pass: validate every payload (function bodies are left to
-    // `Component::new`, which validates them while compiling) and note the
-    // root's own imports and exports, outside any nested module or
-    // component.
-    let mut validator = Validator::new_with_features(WasmFeatures::all());
-    let mut depth = 0usize;
-    let mut root_types = None;
-    let mut imports = Vec::new();
-    let mut exports = Vec::new();
-    let invalid = |e: wasmparser::BinaryReaderError| format!("not a valid component: {e}");
-    for payload in Parser::new(0).parse_all(bytes) {
-        let payload = payload.map_err(invalid)?;
-        match &payload {
-            Payload::ModuleSection { .. } | Payload::ComponentSection { .. } => depth += 1,
-            Payload::ComponentImportSection(reader) if depth == 0 => {
-                for import in reader.clone() {
-                    imports.push(import.map_err(invalid)?.name.name);
-                }
-            }
-            Payload::ComponentExportSection(reader) if depth == 0 => {
-                for export in reader.clone() {
-                    exports.push(export.map_err(invalid)?.name.name);
-                }
-            }
-            _ => {}
-        }
-        if let ValidPayload::End(types) = validator.payload(&payload).map_err(invalid)? {
-            if depth == 0 {
-                root_types = Some(types);
-            } else {
-                depth -= 1;
-            }
-        }
-    }
-    let types = root_types.ok_or("not a valid component: it has no end")?;
-    let types = types.as_ref();
-    let mut imported = std::collections::HashSet::new();
-    for name in imports {
-        if let Some(item) = types.component_item_for_import(name) {
-            check(name, &item.ty, types).map_err(|e| format!("import `{name}`: {e}"))?;
-            if let ComponentEntityType::Instance(id) = item.ty {
-                imported.insert(id);
-            }
-        }
-    }
-    for name in exports {
-        if let Some(item) = types.component_item_for_export(name) {
-            check(name, &item.ty, types).map_err(|e| format!("export `{name}`: {e}"))?;
-            // The decoder maps an instance's types once: an instance both
-            // imported and exported would be mapped twice.
-            if let ComponentEntityType::Instance(id) = item.ty
-                && imported.contains(&id)
+                .find(|c| c.link_name() == name)
+                .or_else(|| witgraph_ir::interface::resolve_import(declared, name));
+            if let Some(capability) = found
+                && !used.iter().any(|u| u.interface == capability.interface)
             {
-                return Err(format!("export `{name}`: it exports an imported instance"));
+                used.push(capability.clone());
             }
         }
+        used.sort_by(|a, b| a.interface.cmp(&b.interface));
+        used
     }
-    Ok(())
 }
 
-/// Decodes the WIT embedded in a component, lowers it, and checks that the
-/// component implements `contract`: the same `run` kind and ports, and no
-/// capability import the contract does not declare. Returns the bytes' own
-/// view of their world ([`lower_component`]), whose `export` is the name
-/// the component exports its `node` interface under.
-///
-/// The capabilities are a subset check, item by item, not an equality: a
-/// component built from the contract's world imports only the functions
-/// and resources its code uses, and an interface pulled in only for its
-/// types imports none. Every item it does import must have the signature
-/// the contract declares.
-pub fn verify_component(
-    contract: &ComponentContract,
-    bytes: &[u8],
-) -> Result<Lowered, VerifyError> {
-    let bad = VerifyError::Bad;
-    let mismatch = VerifyError::Mismatch;
-    let found = lower_component(bytes, &contract.id).map_err(|e| bad(e.to_string()))?;
-    for (direction, expected, actual) in [
-        ("input", &contract.inputs, &found.contract.inputs),
-        ("output", &contract.outputs, &found.contract.outputs),
-    ] {
-        if let Some(difference) = port_difference(expected, actual) {
-            return Err(mismatch(format!("{direction} {difference}")));
-        }
+/// Rewrites any world import whose interface the component imports at another
+/// semver-compatible version to that version, using the newest compatible
+/// import declared in the world. `wit-component 0.261`'s `targets(..., true)`
+/// predates PR #2763 and only strips versions on the world side, so we align
+/// semver-compatible import versions here and call `targets(..., false)`.
+fn align_semver_imports<'a>(
+    resolve: &'a wit_parser::Resolve,
+    world: wit_parser::WorldId,
+    imports: &Imports,
+) -> std::borrow::Cow<'a, wit_parser::Resolve> {
+    let world_ifaces: Vec<(wit_parser::InterfaceId, String)> = resolve.worlds[world]
+        .imports
+        .keys()
+        .filter_map(|key| match *key {
+            wit_parser::WorldKey::Interface(id) => Some((id, resolve.id_of(id)?)),
+            wit_parser::WorldKey::Name(_) => None,
+        })
+        .collect();
+    let rewrites: Vec<_> = imports
+        .names()
+        .iter()
+        .filter(|name| !world_ifaces.iter().any(|(_, w)| w == *name))
+        .filter_map(|name| {
+            let version = witgraph_ir::interface::interface_version(name)?;
+            let (iface_id, _) = world_ifaces
+                .iter()
+                .filter(|(_, w)| witgraph_ir::interface::semver_compatible(w, name))
+                .max_by_key(|(_, w)| witgraph_ir::interface::interface_version(w))?;
+            Some((*iface_id, version))
+        })
+        .collect();
+    if rewrites.is_empty() {
+        return std::borrow::Cow::Borrowed(resolve);
     }
-    for capability in &found.contract.capabilities {
-        // wit-component merges semver-compatible imports to the newest
-        // version, and wasmtime's linker resolves such an import to the
-        // newest compatible definition: check against that one.
-        let declared =
-            witgraph_ir::interface::resolve_import(&contract.capabilities, &capability.interface);
-        let Some(declared) = declared else {
-            return Err(mismatch(format!(
-                "the bytes import `{}`, which the contract does not declare",
-                capability.interface
-            )));
+    let mut cloned = resolve.clone();
+    for (iface_id, version) in rewrites {
+        let Some(old_pkg) = cloned.interfaces[iface_id].package else {
+            continue;
         };
-        // A label stands for the same interface on both sides, at a
-        // compatible version.
-        let same_interface = match (&declared.implements, &capability.implements) {
+        let mut new_pkg = cloned.packages[old_pkg].clone();
+        new_pkg.name.version = Some(version);
+        new_pkg.interfaces.clear();
+        new_pkg.worlds.clear();
+        if let Some(ref name) = cloned.interfaces[iface_id].name {
+            new_pkg.interfaces.insert(name.clone(), iface_id);
+        }
+        let new_pkg_id = cloned.packages.alloc(new_pkg);
+        cloned.interfaces[iface_id].package = Some(new_pkg_id);
+    }
+    std::borrow::Cow::Owned(cloned)
+}
+
+/// Checks that `bytes` target `world` of `source` (wit-component's
+/// [`targets`], semver-compatible imports matched as wasmtime links them),
+/// and returns what they import.
+pub fn verify_component(
+    source: &WitSource,
+    world: &WorldRef,
+    bytes: &[u8],
+) -> Result<Imports, VerifyError> {
+    let id =
+        find_world(source, world).ok_or_else(|| VerifyError::NoWorld(Box::new(world.clone())))?;
+    let imports = Imports::of(bytes)?;
+    let mismatch = |message: String| VerifyError::Mismatch {
+        world: Box::new(world.clone()),
+        message,
+    };
+    let resolve = align_semver_imports(&source.resolve, id, &imports);
+    targets(&resolve, id, bytes, false).map_err(|e| mismatch(format!("{e:#}")))?;
+    // Types are matched structurally: a label must also stand for the
+    // interface the world's does.
+    let declared = crate::lower::world_capabilities(source, id);
+    for (name, implements) in imports.0.iter().zip(&imports.1) {
+        let Some(capability) = declared.iter().find(|c| &c.interface == name) else {
+            continue;
+        };
+        let same = match (&capability.implements, implements) {
             (None, None) => true,
-            (Some(expected), Some(found)) => semver_compatible(expected, found),
+            (Some(expected), Some(found)) => {
+                witgraph_ir::interface::semver_compatible(expected, found)
+            }
             _ => false,
         };
-        if !same_interface {
-            let name = |i: &Option<String>| i.clone().unwrap_or_else(|| "no interface".into());
+        if !same {
+            let what = |i: &Option<String>| i.clone().unwrap_or_else(|| "no interface".into());
             return Err(mismatch(format!(
-                "the bytes import `{}` for `{}`, the contract for `{}`",
-                capability.interface,
-                name(&capability.implements),
-                name(&declared.implements)
+                "the bytes import `{name}` for `{}`, the world for `{}`",
+                what(implements),
+                what(&capability.implements)
             )));
         }
-        for (item, signature) in &capability.items {
-            match declared.items.get(item) {
-                Some(expected) if expected == signature => {}
-                Some(expected) => {
-                    return Err(mismatch(format!(
-                        "the bytes import `{}` item `{item}` as `{signature}`, the contract as `{expected}`",
-                        capability.interface
-                    )));
-                }
-                None => {
-                    return Err(mismatch(format!(
-                        "the bytes import `{}` item `{item}`, which the contract does not declare",
-                        capability.interface
-                    )));
-                }
-            }
-        }
     }
-    Ok(found)
-}
-
-/// The first difference between two sides' ports, compared by name.
-fn port_difference(expected: &[PortDef], found: &[PortDef]) -> Option<String> {
-    let by_name = |ports: &[PortDef]| -> BTreeMap<String, PortDef> {
-        ports
-            .iter()
-            .map(|p| (p.name.to_string(), p.clone()))
-            .collect()
-    };
-    let (expected, found) = (by_name(expected), by_name(found));
-    let describe = |p: &PortDef| {
-        let optional = if p.is_optional() { "optional " } else { "" };
-        format!("{optional}{} of {}", p.kind(), p.type_display())
-    };
-    let names: BTreeSet<&String> = expected.keys().chain(found.keys()).collect();
-    names
-        .into_iter()
-        .find_map(|name| match (expected.get(name), found.get(name)) {
-            (Some(_), None) => Some(format!("port `{name}` is missing from the bytes")),
-            (None, Some(_)) => Some(format!("port `{name}` is not in the contract")),
-            (Some(e), Some(f)) if e.port_type != f.port_type => Some(format!(
-                "port `{name}` is a {} in the contract but a {} in the bytes",
-                describe(e),
-                describe(f)
-            )),
-            _ => None,
-        })
+    Ok(imports)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::load::load_str;
+
+    const WIT: &str = r#"
+        package demo:pair@0.1.0;
+        interface clock { now: func() -> u64; }
+        world doubler {
+            import clock;
+            export node: interface {
+                record inputs { x: u32 }
+                record outputs { y: u32 }
+                run: async func(inputs: inputs) -> outputs;
+            }
+        }
+        world tripler {
+            export node: interface {
+                record inputs { x: u32 }
+                record outputs { y: u32, z: u32 }
+                run: async func(inputs: inputs) -> outputs;
+            }
+        }
+    "#;
+
+    /// A component of `world`, made of a dummy module.
+    fn component(source: &WitSource, world: &str) -> Vec<u8> {
+        let world = find_world(source, &world.parse().unwrap()).unwrap();
+        let mut module = wit_component::dummy_module(
+            &source.resolve,
+            world,
+            wit_parser::ManglingAndAbi::Legacy(wit_parser::LiftLowerAbi::Sync),
+        );
+        wit_component::embed_component_metadata(
+            &mut module,
+            &source.resolve,
+            world,
+            wit_component::StringEncoding::UTF8,
+            false,
+        )
+        .unwrap();
+        wit_component::ComponentEncoder::default()
+            .module(&module)
+            .unwrap()
+            .encode()
+            .unwrap()
+    }
 
     #[test]
-    fn shapes_the_decoder_panics_on_are_refused() {
-        let id: witgraph_ir::ComponentRef = "a:b/c@0.1.0".parse().unwrap();
-        for (shape, wat) in [
-            (
-                "an imported instance exported again",
-                r#"(component
-                    (import "a:b/c" (instance $i (type $t u32) (export "t" (type (eq $t)))))
-                    (export "a:b/c" (instance $i)))"#,
+    fn bytes_target_their_world_and_no_other() {
+        let source = load_str("pair.wit", WIT).unwrap();
+        let doubler = component(&source, "demo:pair/doubler@0.1.0");
+        let imports = verify_component(
+            &source,
+            &"demo:pair/doubler@0.1.0".parse().unwrap(),
+            &doubler,
+        )
+        .unwrap();
+        assert_eq!(
+            imports.imported_as("demo:pair/clock@0.1.0"),
+            Some("demo:pair/clock@0.1.0")
+        );
+        assert_eq!(
+            imports.imported_as("demo:pair/clock@0.1.5"),
+            Some("demo:pair/clock@0.1.0")
+        );
+        assert!(matches!(
+            verify_component(
+                &source,
+                &"demo:pair/tripler@0.1.0".parse().unwrap(),
+                &doubler
             ),
-            (
-                "a function with an interface's name",
-                r#"(component (import "a:b/c" (func)))"#,
+            Err(VerifyError::Mismatch { .. })
+        ));
+        assert!(matches!(
+            verify_component(&source, &"demo:pair/other@0.1.0".parse().unwrap(), &doubler),
+            Err(VerifyError::NoWorld(_))
+        ));
+        assert!(matches!(
+            verify_component(
+                &source,
+                &"demo:pair/doubler@0.1.0".parse().unwrap(),
+                b"nope"
             ),
-            (
-                "a function with a dependency's name",
-                r#"(component (import "unlocked-dep=<a:b>" (func)))"#,
-            ),
-        ] {
-            let bytes = wat::parse_str(wat).unwrap();
-            assert!(check_decodable(&bytes).is_err(), "{shape}");
-            assert!(lower_component(&bytes, &id).is_err(), "{shape}");
-        }
+            Err(VerifyError::Bad(_))
+        ));
     }
 }

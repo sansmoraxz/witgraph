@@ -7,14 +7,14 @@
 //! ([`witgraph_wit::compose::link_node`]), once per node component and set
 //! of links.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use sha2::{Digest, Sha256};
-use wasm_bindgen::JsError;
-use witgraph_ir::{Capability, CompiledGraph, ComponentRef, Link, NodeId};
-use witgraph_wit::compose::{LinkedProvider, imported_as, link_node};
-use witgraph_wit::lower::Lowered;
+use witgraph_ir::{Capability, CompiledGraph, ComponentName, ContractId, LinkKey, NodeId};
+use witgraph_wit::compose::{link_node, linked_providers};
+use witgraph_wit::verify::Imports;
 
+use crate::component::Entry;
 use crate::graph::{error, hex};
 
 /// A node component with its links composed in.
@@ -37,33 +37,21 @@ pub struct Linked {
     pub of_node: HashMap<NodeId, usize>,
 }
 
-/// What identifies a link among a node's: its import, provider and export.
-type LinkKey = (String, ComponentRef, String);
-
 /// The bytes of the component a link names as its provider, among the
-/// `components` entries `load` was given. A provider has no contract for a
-/// content hash to name, so a pinned ref takes only the entry with that
-/// very ref. An unpinned one takes the entry with its own ref, else the one
-/// pinned entry of its world.
-fn provider_bytes<'e>(
-    entries: &'e [(ComponentRef, Vec<u8>)],
-    provider: &ComponentRef,
-) -> Result<&'e [u8], String> {
-    if let Some((_, bytes)) = entries.iter().find(|(id, _)| id == provider) {
-        return Ok(bytes);
-    }
-    let missing = || format!("no component `{provider:#}` for the provider of a link");
-    if provider.content_hash.is_some() {
-        return Err(missing());
-    }
-    let mut pinned = entries.iter().filter(|(id, _)| id.matches(provider));
-    match (pinned.next(), pinned.next()) {
-        (None, _) => Err(missing()),
-        (Some((_, bytes)), None) => Ok(bytes),
-        (Some((first, _)), Some((second, _))) => Err(format!(
-            "the provider `{provider}` of a link is ambiguous: `{first:#}` and `{second:#}` both fit"
-        )),
-    }
+/// `components` entries `load` was given, and what it imports.
+fn provider<'e>(
+    entries: &'e [Entry],
+    provider: &ComponentName,
+) -> Result<(&'e [u8], &'e [Capability]), String> {
+    let entry = entries
+        .iter()
+        .find(|e| &e.name == provider)
+        .ok_or_else(|| format!("no component `{provider}` for the provider of a link"))?;
+    let bytes = entry
+        .bytes
+        .as_deref()
+        .ok_or_else(|| format!("the provider `{provider}` of a link has no `bytes`"))?;
+    Ok((bytes, &entry.described.capabilities))
 }
 
 /// Composes each node's links into its component. `entries` are the
@@ -74,73 +62,46 @@ fn provider_bytes<'e>(
 /// left out of the result: it runs as it is.
 pub fn compose_links(
     compiled: &CompiledGraph,
-    entries: &[(ComponentRef, Vec<u8>)],
+    entries: &[Entry],
     of_node: &HashMap<NodeId, u32>,
 ) -> Result<Linked, wasm_bindgen::JsError> {
     let mut linked = Linked::default();
     // Each component and set of links already composed, and where; a
     // `None` is a set none of whose links applies.
-    let mut done: HashMap<(&ComponentRef, Vec<LinkKey>), Option<usize>> = HashMap::new();
-    let mut lowered: HashMap<&ComponentRef, Lowered> = HashMap::new();
-    let mut decodable = HashSet::new();
+    let mut done: HashMap<(&ContractId, Vec<LinkKey>), Option<usize>> = HashMap::new();
+    let mut imported: HashMap<&ContractId, Imports> = HashMap::new();
     for node in &compiled.graph().nodes {
-        let mut links: Vec<&Link> = compiled
-            .graph()
-            .links
-            .iter()
-            .filter(|link| link.node == node.id)
-            .collect();
+        let links = compiled.link_keys(&node.id);
         if links.is_empty() {
             continue;
         }
         let contract = compiled
             .contract_for(&node.id)
             .ok_or_else(|| error(format!("unknown node `{}`", node.id)))?;
-        links.sort_by(|a, b| {
-            (&a.import, &a.provider, &a.export).cmp(&(&b.import, &b.provider, &b.export))
-        });
-        let key = (
-            &contract.id,
-            links
-                .iter()
-                .map(|l| (l.import.clone(), l.provider.clone(), l.export.clone()))
-                .collect::<Vec<_>>(),
-        );
+        let key = (&contract.id, links);
         if let Some(&index) = done.get(&key) {
             if let Some(index) = index {
                 linked.of_node.insert(node.id.clone(), index);
             }
             continue;
         }
-        let bytes = of_node
+        let entry = of_node
             .get(&node.id)
             .and_then(|&index| entries.get(index as usize))
-            .map(|(_, bytes)| bytes.as_slice())
             .ok_or_else(|| error(format!("node `{}` has no component", node.id)))?;
-        if !lowered.contains_key(&contract.id) {
-            let view = witgraph_wit::lower_component(bytes, &contract.id).map_err(error)?;
-            lowered.insert(&contract.id, view);
+        let bytes = entry.bytes()?;
+        let export = entry
+            .world(&contract.id)
+            .map(|w| w.export.as_str())
+            .ok_or_else(|| error(format!("node `{}` has no component", node.id)))?;
+        if !imported.contains_key(&contract.id) {
+            imported.insert(&contract.id, Imports::of(bytes).map_err(error)?);
         }
-        let view = &lowered[&contract.id];
-        // A link whose import the bytes never use is left out, so its
-        // provider need not be there.
-        let providers = links
-            .iter()
-            .map(|link| {
-                let bytes = match imported_as(view, &link.import) {
-                    Some(_) => provider_bytes(entries, &link.provider)
-                        .map_err(|e| error(format!("component `{}`: {e}", contract.id)))?,
-                    None => &[][..],
-                };
-                Ok(LinkedProvider {
-                    import: &link.import,
-                    provider: &link.provider,
-                    bytes,
-                    export: &link.export,
-                })
-            })
-            .collect::<Result<Vec<_>, JsError>>()?;
-        let result = link_node(contract, bytes, view, &providers, &mut decodable)
+        let imports = &imported[&contract.id];
+        let providers = linked_providers(imports, &key.1, |name| {
+            provider(entries, name).map_err(|e| error(format!("component `{}`: {e}", contract.id)))
+        })?;
+        let result = link_node(contract, bytes, export, imports, &providers)
             .map_err(|e| error(format!("component `{}`: {e}", contract.id)))?;
         let index = match result.bytes {
             std::borrow::Cow::Borrowed(_) => None,

@@ -7,26 +7,24 @@ mod precompiled;
 #[cfg(feature = "compile")]
 use std::borrow::Cow;
 use std::collections::HashMap;
-#[cfg(feature = "compile")]
-use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
-#[cfg(feature = "compile")]
-use std::sync::OnceLock;
 
 use wasmtime::Engine;
 use wasmtime::component::{Component, Type};
 #[cfg(feature = "compile")]
-use witgraph_ir::PackageRef;
+use witgraph_ir::ComponentName;
 use witgraph_ir::{
-    Capability, CompiledConnection, CompiledGraph, ComponentContract, ComponentRef, NodeId,
+    Capability, CompiledConnection, CompiledGraph, ComponentContract, ContractId, LinkKey, NodeId,
     PortDef, PortKind, PortRef,
 };
 use witgraph_sched::{RunShape, Scheduler};
 #[cfg(feature = "compile")]
-use witgraph_wit::compose::{LinkedProvider, imported_as, link_node};
+use witgraph_wit::Artifact;
 #[cfg(feature = "compile")]
-use witgraph_wit::lower::Lowered;
+use witgraph_wit::compose::{LinkedProvider, link_node, linked_providers};
+#[cfg(feature = "compile")]
+use witgraph_wit::verify::Imports;
 
 use super::{RuntimeConfig, RuntimeGraph};
 #[cfg(feature = "compile")]
@@ -78,9 +76,6 @@ struct Parts {
     source: Option<String>,
 }
 
-/// What identifies a link among a node's: its import, provider and export.
-type LinkKey = (String, ComponentRef, String);
-
 /// A component checked against its contract, with its links composed in:
 /// everything preparing does except compiling.
 #[cfg(feature = "compile")]
@@ -92,17 +87,16 @@ struct Checked<'a> {
 
 #[cfg(feature = "compile")]
 impl<'a> Checked<'a> {
-    /// Composes `links` into `bytes`, which implement `contract` as
-    /// `lowered` (from [`verify`]) says: see [`witgraph_wit::compose::link_node`],
-    /// which decides which links apply and what the result imports.
-    /// `decodable` holds the providers (by the address and length of their
-    /// bytes) already checked in this load.
+    /// Composes `links` into `bytes`, which implement `contract`, export its
+    /// `node` interface as `export`, and import `imports`: see
+    /// [`witgraph_wit::compose::link_node`], which decides which links apply
+    /// and what the result imports.
     fn new(
         contract: &'a ComponentContract,
         bytes: &'a [u8],
-        lowered: &Lowered,
+        export: &str,
+        imports: &Imports,
         links: &[LinkedProvider<'_>],
-        decodable: &mut HashSet<(usize, usize)>,
     ) -> Result<Self, LoadError> {
         let mut keys: Vec<LinkKey> = links
             .iter()
@@ -115,13 +109,12 @@ impl<'a> Checked<'a> {
             })
             .collect();
         keys.sort();
-        let linked = link_node(contract, bytes, lowered, links, decodable).map_err(|e| {
-            LoadError::BadLink {
+        let linked =
+            link_node(contract, bytes, export, imports, links).map_err(|e| LoadError::BadLink {
                 component: Box::new(contract.id.clone()),
                 import: e.import,
                 message: e.message,
-            }
-        })?;
+            })?;
         Ok(Self {
             parts: Parts {
                 contract: contract.clone(),
@@ -153,28 +146,26 @@ impl<'a> Checked<'a> {
 }
 
 impl PreparedComponent {
-    /// Checks `bytes` against `contract` and compiles them on `engine`.
+    /// Checks `artifact` against `contract` and compiles it on `engine`.
     ///
-    /// The WIT embedded in the bytes is decoded and lowered, and must
-    /// describe the same ports as `contract`, and import no
-    /// capability item the contract does not declare with the same
-    /// signature ([`LoadError::ContractMismatch`]). Bytes that are not a
-    /// valid component, whose WIT cannot be decoded, or that fail to
-    /// compile on `engine` are a [`LoadError::BadComponent`]; an engine
-    /// that cannot run a graph is an `InvalidConfig`
-    /// ([`LoadError::Runtime`]). What the bytes import is what the host is
-    /// asked for when the graph loads ([`Host::check`], [`Host::link`]).
+    /// The component bytes are checked to target `contract`'s world in
+    /// `artifact`'s WIT ([`LoadError::ContractMismatch`]). Bytes that are not
+    /// a valid component, whose WIT fails to lower, or that fail to compile on
+    /// `engine` are a [`LoadError::BadComponent`]; an engine that cannot run a
+    /// graph is an `InvalidConfig` ([`LoadError::Runtime`]). What the bytes
+    /// import is what the host is asked for when the graph loads
+    /// ([`Host::check`], [`Host::link`]).
     #[cfg(feature = "compile")]
     pub fn new(
         engine: &Engine,
         contract: &ComponentContract,
-        bytes: &[u8],
+        artifact: Artifact<'_>,
     ) -> Result<Self, LoadError> {
-        Self::linked(engine, contract, bytes, &[])
+        Self::linked(engine, contract, artifact, &[])
     }
 
-    /// Like [`new`](Self::new), for a node with links: checks `bytes`
-    /// against `contract`, composes each link's provider into them, and
+    /// Like [`new`](Self::new), for a node with links: checks `artifact`
+    /// against `contract`, composes each link's provider into it, and
     /// compiles the result on `engine`.
     ///
     /// Composition checks every link it composes in: the provider must have
@@ -190,14 +181,14 @@ impl PreparedComponent {
     pub fn linked(
         engine: &Engine,
         contract: &ComponentContract,
-        bytes: &[u8],
+        artifact: Artifact<'_>,
         links: &[LinkedProvider<'_>],
     ) -> Result<Self, LoadError> {
-        let lowered = verify(contract, bytes)?;
+        let (imports, export) = verify(contract, artifact)?;
         let prepared =
-            Checked::new(contract, bytes, &lowered, links, &mut HashSet::new())?.compile(engine)?;
+            Checked::new(contract, artifact.bytes, &export, &imports, links)?.compile(engine)?;
         #[cfg(feature = "precompiled")]
-        let prepared = prepared.with_source(bytes, links);
+        let prepared = prepared.with_source(artifact.bytes, links);
         Ok(prepared)
     }
 
@@ -210,20 +201,6 @@ impl PreparedComponent {
     pub fn engine(&self) -> &Engine {
         self.component.engine()
     }
-}
-
-/// Whether `ours`, a prepared component's links, are `theirs`, a node's: the
-/// same imports and exports, from providers that match. A provider the
-/// node pins by content hash must have been prepared under that very ref.
-fn same_links(ours: &[LinkKey], theirs: &[LinkKey]) -> bool {
-    ours.len() == theirs.len()
-        && ours.iter().zip(theirs).all(|(ours, theirs)| {
-            let provider = match theirs.1.content_hash {
-                Some(_) => ours.1 == theirs.1,
-                None => ours.1.matches(&theirs.1),
-            };
-            ours.0 == theirs.0 && ours.2 == theirs.2 && provider
-        })
 }
 
 /// Asks `host` for every capability `node` imports.
@@ -286,29 +263,23 @@ impl<M: RuntimeMode> RuntimeGraph<M, NoCapabilities> {
     /// [`load_with_host`](RuntimeGraph::load_with_host).
     pub async fn load(
         compiled: CompiledGraph,
-        wasm: &HashMap<ComponentRef, &[u8]>,
+        components: &HashMap<ComponentName, Artifact<'_>>,
         config: RuntimeConfig,
         mode: M,
     ) -> Result<Self, LoadError> {
-        Self::load_with_host(compiled, wasm, config, mode, NoCapabilities).await
+        Self::load_with_host(compiled, components, config, mode, NoCapabilities).await
     }
 }
 
 impl<M: RuntimeMode, H: Host> RuntimeGraph<M, H> {
-    /// Loads a compiled graph with WASM component bytes, with `host`
-    /// providing capability imports and island Store data.
+    /// Loads a compiled graph with its components (bytes and WIT, keyed by
+    /// their names in the graph's component table), with `host` providing
+    /// capability imports and island Store data.
     ///
-    /// `wasm` maps each component a node instantiates (by the
-    /// [`ComponentRef`] of its resolved contract, or the same ref without a
-    /// content hash) to its encoded component bytes, and each provider a
-    /// link names to its bytes. A provider has no contract for a content
-    /// hash to name, so a link's provider pinned with one must be a key of
-    /// `wasm` exactly; an unpinned one takes its own key, a key without a
-    /// hash of its package, version and world, or the one pinned key of
-    /// them. Each component is prepared
-    /// ([`PreparedComponent::new`]) on [`RuntimeConfig::engine`] (or a new
-    /// engine), then loaded as [`load_prepared`](Self::load_prepared) does.
-    /// Every node's capabilities are checked ([`Host::check`]) before
+    /// Each component is checked to target the worlds nodes run of it,
+    /// prepared ([`PreparedComponent::new`]) on [`RuntimeConfig::engine`] (or
+    /// a new engine), then loaded as [`load_prepared`](Self::load_prepared)
+    /// does. Every node's capabilities are checked ([`Host::check`]) before
     /// anything is compiled.
     ///
     /// Preparing compiles every component *synchronously on the task that
@@ -319,7 +290,7 @@ impl<M: RuntimeMode, H: Host> RuntimeGraph<M, H> {
     #[cfg(feature = "compile")]
     pub async fn load_with_host(
         compiled: CompiledGraph,
-        wasm: &HashMap<ComponentRef, &[u8]>,
+        components: &HashMap<ComponentName, Artifact<'_>>,
         config: RuntimeConfig,
         mode: M,
         host: H,
@@ -330,59 +301,46 @@ impl<M: RuntimeMode, H: Host> RuntimeGraph<M, H> {
             None => config.new_engine()?,
         };
         validate_engine(&engine)?;
-        let wasm = WasmIndex::new(wasm);
-        let missing = |id: &ComponentRef| LoadError::MissingWasm {
-            component: Box::new(id.clone()),
+        let missing = |name: &ComponentName| LoadError::MissingWasm {
+            component: name.clone(),
         };
         // One component per contract and set of links: nodes of one
-        // component with other links are other compositions. Each
+        // contract with other links are other compositions. Each
         // contract's bytes are verified once, whatever their links.
         let mut checked: Vec<Checked<'_>> = Vec::new();
         // Each contract and set of links already checked, and where.
-        let mut index_of: HashMap<(&ComponentRef, Vec<LinkKey>), usize> = HashMap::new();
-        let mut verified: HashMap<&ComponentRef, (&[u8], Lowered)> = HashMap::new();
-        let mut decodable = HashSet::new();
+        let mut index_of: HashMap<(&ContractId, Vec<LinkKey>), usize> = HashMap::new();
+        let mut verified: HashMap<&ContractId, (Artifact<'_>, Imports, String)> = HashMap::new();
         let mut of_node = Vec::with_capacity(compiled.graph().nodes.len());
         for node in &compiled.graph().nodes {
             let contract = contract_of(&compiled, &node.id)?;
-            let key = (&contract.id, link_keys(&compiled, &node.id));
+            let key = (&contract.id, compiled.link_keys(&node.id));
             if let Some(&index) = index_of.get(&key) {
                 of_node.push((&node.id, index));
                 continue;
             }
-            let (bytes, lowered) = match verified.entry(&contract.id) {
+            let (found, imports, export) = match verified.entry(&contract.id) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
-                    let bytes = wasm
-                        .component(&contract.id)
-                        .ok_or_else(|| missing(&contract.id))?;
-                    entry.insert((bytes, verify(contract, bytes)?))
+                    let &found = components
+                        .get(&contract.id.component)
+                        .ok_or_else(|| missing(&contract.id.component))?;
+                    let (imports, export) = verify(contract, found)?;
+                    entry.insert((found, imports, export))
                 }
             };
-            // A link whose import the bytes never use is left out, so its
-            // provider need not be there.
-            let links = key
-                .1
-                .iter()
-                .map(|(import, provider, export)| {
-                    let bytes = match imported_as(lowered, import) {
-                        Some(_) => wasm.provider(provider)?,
-                        None => &[][..],
-                    };
-                    Ok(LinkedProvider {
-                        import,
-                        provider,
-                        bytes,
-                        export,
-                    })
-                })
-                .collect::<Result<Vec<_>, LoadError>>()?;
+            let links = linked_providers(imports, &key.1, |name| {
+                components
+                    .get(name)
+                    .map(|p| (p.bytes, p.capabilities))
+                    .ok_or_else(|| missing(name))
+            })?;
             checked.push(Checked::new(
                 contract,
-                bytes,
-                lowered,
+                found.bytes,
+                export,
+                imports,
                 &links,
-                &mut decodable,
             )?);
             let index = checked.len() - 1;
             index_of.insert(key, index);
@@ -438,7 +396,7 @@ impl<M: RuntimeMode, H: Host> RuntimeGraph<M, H> {
         }
         // Every node's component, and what the host is asked for: all
         // checked before anything is linked.
-        let mut by_id: HashMap<&ComponentRef, Vec<&PreparedComponent>> = HashMap::new();
+        let mut by_id: HashMap<&ContractId, Vec<&PreparedComponent>> = HashMap::new();
         for p in prepared {
             by_id.entry(&p.parts.contract.id).or_default().push(p);
         }
@@ -668,45 +626,26 @@ fn port_types(
     }
 }
 
-/// The links of `node`, as [`PreparedComponent`] keys them: sorted.
-fn link_keys(compiled: &CompiledGraph, node: &NodeId) -> Vec<LinkKey> {
-    let mut keys: Vec<LinkKey> = compiled
-        .links_of(node)
-        .map(|l| (l.import.clone(), l.provider.clone(), l.export.clone()))
-        .collect();
-    keys.sort();
-    keys
-}
-
 /// The prepared component `node` runs: one prepared against its very
-/// contract, with its links. A node whose link leaves its provider
-/// unpinned takes the component prepared with exactly its links first, and
-/// only otherwise one prepared with a pinned provider that matches.
+/// contract, with its links.
 fn prepared_for<'p>(
     compiled: &CompiledGraph,
-    by_id: &HashMap<&ComponentRef, Vec<&'p PreparedComponent>>,
+    by_id: &HashMap<&ContractId, Vec<&'p PreparedComponent>>,
     node: &NodeId,
 ) -> Result<&'p PreparedComponent, LoadError> {
     let contract = contract_of(compiled, node)?;
-    let keys = link_keys(compiled, node);
+    let keys = compiled.link_keys(node);
     let Some(same_id) = by_id.get(&contract.id) else {
         return Err(LoadError::MissingWasm {
-            component: Box::new(contract.id.clone()),
+            component: contract.id.component.clone(),
         });
     };
     let mismatch = |message: String| LoadError::ContractMismatch {
         component: Box::new(contract.id.clone()),
         message,
     };
-    let linked = || {
-        same_id
-            .iter()
-            .copied()
-            .filter(|p| same_links(&p.parts.links, &keys))
-    };
-    let fits = |p: &&PreparedComponent| p.parts.contract == *contract;
-    let exact = linked().find(|p| fits(p) && p.parts.links == keys);
-    match exact.or_else(|| linked().find(fits)) {
+    let linked = || same_id.iter().copied().filter(|p| p.parts.links == keys);
+    match linked().find(|p| p.parts.contract == *contract) {
         Some(prepared) => Ok(prepared),
         None if linked().next().is_some() => Err(mismatch(
             "it was prepared against another contract with the same id".into(),
@@ -832,112 +771,39 @@ pub(super) fn contract_of<'a>(
         .ok_or_else(|| RuntimeError::UnknownNode { node: node.clone() })
 }
 
-/// The keys given for one world, with their bytes.
+/// Checks that `found` targets the world `contract` is of
+/// ([`witgraph_wit::verify::verify_component`]), and returns what it imports,
+/// and the name it exports its `node` interface under, as its WIT says.
 #[cfg(feature = "compile")]
-type World<'w, 'a> = Vec<(&'w ComponentRef, &'a [u8])>;
-
-/// The given bytes, looked up by exact key and, on a miss, by package
-/// (version included) and world: a miss costs the keys of that one world,
-/// not every key given. The index for misses is built on the first one.
-#[cfg(feature = "compile")]
-struct WasmIndex<'w, 'a> {
-    wasm: &'w HashMap<ComponentRef, &'a [u8]>,
-    by_world: OnceLock<HashMap<&'w PackageRef, HashMap<&'w str, World<'w, 'a>>>>,
-}
-
-#[cfg(feature = "compile")]
-impl<'w, 'a> WasmIndex<'w, 'a> {
-    fn new(wasm: &'w HashMap<ComponentRef, &'a [u8]>) -> Self {
-        Self {
-            wasm,
-            by_world: OnceLock::new(),
-        }
-    }
-
-    /// The keys of `id`'s world, with their bytes.
-    fn world(&self, id: &ComponentRef) -> &[(&'w ComponentRef, &'a [u8])] {
-        let wasm = self.wasm;
-        self.by_world
-            .get_or_init(|| {
-                let mut by_world: HashMap<_, HashMap<_, World<'w, 'a>>> = HashMap::new();
-                for (key, &bytes) in wasm {
-                    by_world
-                        .entry(&key.package)
-                        .or_default()
-                        .entry(key.world.as_str())
-                        .or_default()
-                        .push((key, bytes));
-                }
-                by_world
-            })
-            .get(&id.package)
-            .and_then(|worlds| worlds.get(id.world.as_str()))
-            .map_or(&[], Vec::as_slice)
-    }
-
-    /// The bytes keyed by exactly `id`.
-    fn get(&self, id: &ComponentRef) -> Option<&'a [u8]> {
-        self.wasm.get(id).copied()
-    }
-
-    /// The bytes for a component: keyed by its full ref, or by a ref
-    /// without a content hash that matches it (same package, version
-    /// included, and world).
-    fn component(&self, id: &ComponentRef) -> Option<&'a [u8]> {
-        self.get(id).or_else(|| {
-            self.world(id)
-                .iter()
-                .find(|(key, _)| key.content_hash.is_none())
-                .map(|(_, bytes)| *bytes)
-        })
-    }
-
-    /// The bytes of a link's provider. A provider has no contract for a
-    /// hash to name, so a pinned ref takes only its own key. An unpinned
-    /// one takes its own key, else the one pinned key of its world:
-    /// several are [`LoadError::AmbiguousProvider`], none
-    /// [`LoadError::MissingWasm`].
-    fn provider(&self, provider: &ComponentRef) -> Result<&'a [u8], LoadError> {
-        let missing = || LoadError::MissingWasm {
-            component: Box::new(provider.clone()),
-        };
-        if let Some(bytes) = self.get(provider) {
-            return Ok(bytes);
-        }
-        if provider.content_hash.is_some() {
-            return Err(missing());
-        }
-        // Its own key is not there, so every key of its world is pinned.
-        match self.world(provider) {
-            [] => Err(missing()),
-            [(_, bytes)] => Ok(bytes),
-            pinned => {
-                let mut candidates: Vec<ComponentRef> =
-                    pinned.iter().map(|(key, _)| (*key).clone()).collect();
-                candidates.sort();
-                Err(LoadError::AmbiguousProvider {
-                    provider: Box::new(provider.clone()),
-                    candidates,
-                })
-            }
-        }
-    }
-}
-
-/// Checks that `bytes` implement `contract`
-/// ([`witgraph_wit::verify::verify_component`]), and returns the bytes' own
-/// view of their world.
-#[cfg(feature = "compile")]
-fn verify(contract: &ComponentContract, bytes: &[u8]) -> Result<Lowered, LoadError> {
+fn verify(
+    contract: &ComponentContract,
+    found: Artifact<'_>,
+) -> Result<(Imports, String), LoadError> {
     use witgraph_wit::verify::VerifyError;
-    let component = Box::new(contract.id.clone());
-    match witgraph_wit::verify::verify_component(contract, bytes) {
-        Ok(lowered) => Ok(lowered),
-        Err(VerifyError::Bad(message)) => Err(LoadError::BadComponent { component, message }),
-        Err(VerifyError::Mismatch(message)) => {
-            Err(LoadError::ContractMismatch { component, message })
+    let component = || Box::new(contract.id.clone());
+    let imports =
+        match witgraph_wit::verify::verify_component(found.wit, &contract.id.world, found.bytes) {
+            Ok(imports) => imports,
+            Err(VerifyError::Bad(message)) => {
+                return Err(LoadError::BadComponent {
+                    component: component(),
+                    message,
+                });
+            }
+            Err(e) => {
+                return Err(LoadError::ContractMismatch {
+                    component: component(),
+                    message: e.to_string(),
+                });
+            }
+        };
+    let lowered = witgraph_wit::lower_world(found.wit, &contract.id).map_err(|e| {
+        LoadError::BadComponent {
+            component: component(),
+            message: e.to_string(),
         }
-    }
+    })?;
+    Ok((imports, lowered.export))
 }
 
 /// Pairs each member of an island with what instantiating it needs, in

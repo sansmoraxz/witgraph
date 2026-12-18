@@ -142,7 +142,8 @@ is bounded (120 values, about 8 MiB).
 ## Saving and loading
 
 _Load_ opens a graph from a JSON file, and _JSON_ downloads the current one.
-_Bundle_ downloads the graph together with its component bytes, so it can be
+_Bundle_ downloads the graph together with its components (their manifests,
+WIT and bytes), so it can be
 opened without anything else. Graph and node attributes (`attrs`) are kept in
 the JSON.
 
@@ -163,14 +164,14 @@ await controller.autoLayout();
 ```
 
 `load` takes the same things as `Session.load` in [the loader](javascript.md):
-the graph as JSON, the component bytes, the scheduler's `wasm`, and a
+the graph as JSON, the components, the scheduler's `wasm`, and a
 `capabilities` callback for anything the nodes import. The controller emits
 `state-changed`, `trace-event`, `fault` and `output-changed` events, so you can
 show your own status or react to edits. `output-changed` fires at most once a
 frame while streams carry items.
 
-The catalog describes each component with the description it carries, a
-`witgraph-docs` section of its bytes
+The catalog lists each world a component provides, described by its world's
+doc comment
 ([Describing a component](components.md#describing-a-component)).
 
 ## Styling

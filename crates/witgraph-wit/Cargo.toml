@@ -24,6 +24,7 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 wasmparser = { workspace = true, features = ["std", "validate", "component-model", "features"] }
 wac-graph = { workspace = true, optional = true }
+wit-component = { workspace = true }
 
 [features]
 # Composing a node with the providers its links name (`compose`).

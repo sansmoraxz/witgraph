@@ -19,18 +19,18 @@ mod topo;
 pub mod wave;
 
 pub use compile::{
-    CompilationFailure, CompiledConnection, CompiledGraph, CompiledNode, ContractIndex,
-    ContractSource, RequiredCapability, Resolution, resolve_contract,
+    CompilationFailure, CompiledConnection, CompiledGraph, CompiledNode, ContractSource, LinkKey,
+    RequiredCapability,
 };
 pub use component::{Capability, ComponentContract};
 pub use diagnostics::{Diagnostic, Diagnostics, Location, Severity};
 pub use graph::{
-    Connection, Fraction, Graph, GraphBuilder, GraphMetadata, Link, Node, ResourceClaim,
-    UnknownNodeError,
+    ComponentEntry, Connection, Fraction, Graph, GraphBuilder, GraphMetadata, Link, Node,
+    ResourceClaim, UnknownNodeError,
 };
 pub use id::{
-    ComponentRef, ConnectionId, LinkId, NodeId, PackageRef, ParseComponentRefError, PortName,
-    PortRef, ResourceId,
+    ComponentName, ConnectionId, ContractId, LinkId, NodeId, ParseRefError, PortName, PortRef,
+    ResourceId, WitRef, WorldRef,
 };
 pub use port::{Carried, HandleType, NodeShape, PortDef, PortDirection, PortKind, PortType};
 pub use wasm_wave;

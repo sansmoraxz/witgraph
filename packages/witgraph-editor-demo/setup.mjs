@@ -94,17 +94,22 @@ mkdirSync('components', { recursive: true });
 
 for (const guest of GUESTS) {
   const buildDir = join(targetDir, 'debug', 'build');
-  const pattern = new RegExp(`test-components-[^/\\\\]+[/\\\\]out[/\\\\]${guest}\\.wasm$`);
-  const src = findNewest(buildDir, (p) => pattern.test(p));
-  if (!src) {
-    console.error(`error: ${guest}.wasm not found in ${buildDir}`);
-    console.error('       build the guests first:  cargo build -p test-components');
-    process.exit(1);
+  for (const suffix of ['.wasm', '.node.json', '.wit.wasm']) {
+    const file = `${guest}${suffix}`;
+    const pattern = new RegExp(
+      `test-components-[^/\\\\]+[/\\\\]out[/\\\\]${file.replaceAll('.', '\\.')}$`,
+    );
+    const src = findNewest(buildDir, (p) => pattern.test(p));
+    if (!src) {
+      console.error(`error: ${file} not found in ${buildDir}`);
+      console.error('       build the guests first:  cargo build -p test-components');
+      process.exit(1);
+    }
+    const dst = join('components', file);
+    copyFileSync(src, dst);
+    console.log(`Copied ${src}`);
+    console.log(`  -> ${dst}`);
   }
-  const dst = join('components', `${guest}.wasm`);
-  copyFileSync(src, dst);
-  console.log(`Copied ${src}`);
-  console.log(`  -> ${dst}`);
 }
 
 const loaderWasm = join('..', 'witgraph-loader', 'pkg', 'witgraph_web_bg.wasm');

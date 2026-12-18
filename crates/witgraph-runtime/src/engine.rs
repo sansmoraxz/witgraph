@@ -1674,9 +1674,7 @@ mod tests {
     async fn echo_in_type() -> Type {
         let engine = new_engine(None).unwrap();
         let node = NodeId::from("e");
-        let contract = witgraph_wit::load_components(test_components::ECHO.wit)
-            .unwrap()
-            .remove(0);
+        let contract = test_components::ECHO.contract();
         let component =
             wasmtime::component::Component::new(&engine, test_components::ECHO.wasm).unwrap();
         let linker = node_linker(&engine, &node, &contract, &NoCapabilities).unwrap();

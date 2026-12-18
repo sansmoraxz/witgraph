@@ -18,12 +18,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use wasmtime::Engine;
 use wasmtime::component::Component;
-use witgraph_ir::{Capability, ComponentContract};
+use witgraph_ir::{Capability, ComponentContract, LinkKey};
+#[cfg(feature = "compile")]
+use witgraph_wit::Artifact;
 #[cfg(feature = "compile")]
 use witgraph_wit::compose::LinkedProvider;
 use witgraph_wit::hash::content_hash;
 
-use super::{LinkKey, Parts, PreparedComponent, validate_engine};
+use super::{Parts, PreparedComponent, validate_engine};
 use crate::error::LoadError;
 
 /// What a saved component starts with; the last byte is the format's version.
@@ -162,12 +164,12 @@ impl PreparedComponent {
     pub unsafe fn load_or_compile(
         engine: &Engine,
         contract: &ComponentContract,
-        bytes: &[u8],
+        artifact: Artifact<'_>,
         links: &[LinkedProvider<'_>],
         path: impl AsRef<Path>,
     ) -> Result<Self, LoadError> {
         let path = path.as_ref();
-        let source = source_hash(bytes, links);
+        let source = source_hash(artifact.bytes, links);
         if let Ok(saved) = fs::read(path) {
             // SAFETY: passed on to the caller.
             match unsafe { Self::deserialize(engine, contract, &saved) } {
@@ -179,7 +181,7 @@ impl PreparedComponent {
                 Ok(_) | Err(_) => {}
             }
         }
-        let prepared = Self::linked(engine, contract, bytes, links)?;
+        let prepared = Self::linked(engine, contract, artifact, links)?;
         save(path, &prepared.serialize()?).map_err(|e| LoadError::BadComponent {
             component: Box::new(contract.id.clone()),
             message: format!("failed to save it to `{}`: {e}", path.display()),

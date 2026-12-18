@@ -1,7 +1,7 @@
 # Running a graph
 
 ```rust
-let mut rt = RuntimeGraph::load(compiled, &wasm, RuntimeConfig::default(), Perf).await?;
+let mut rt = RuntimeGraph::load(compiled, &artifacts, RuntimeConfig::default(), Perf).await?;
 rt.inject(&"scale".into(), &"factor".into(), Val::U32(10))?;
 
 for _ in 0..100 {
@@ -19,23 +19,29 @@ let scaled = rt.read_output(&"scale".into(), &"out".into())?;
 
 ## Loading
 
-`RuntimeGraph::load` takes the compiled graph and a map from each component to
-its bytes. The bytes can come from anywhere. `witgraph-source` fetches them
-from files or OCI registries, optionally pinned to a digest and cached:
+`RuntimeGraph::load` takes the compiled graph and, by name, each component of
+its table: its bytes, with the WIT its node manifest names (an `Artifact`).
+They can come from anywhere. `witgraph-source` resolves a graph's component
+table: it fetches each node manifest, its WIT and its bytes, from files or
+OCI registries, and caches what it pulls:
 
 ```rust
-let sources = vec![
-    ComponentSource::oci(sensor, "ghcr.io/demo/sensor:0.1.0").pinned(digest),
-    ComponentSource::file(alarm, "components/alarm.wasm"),
-];
-let components = Resolver::new().base(dir).cache(cache_dir).resolve(&sources).await?;
-let rt = RuntimeGraph::load(compiled, &components.wasm(), config, Perf).await?;
+let components = Resolver::new()
+    .base(dir)
+    .cache(cache_dir)
+    .resolve(&graph.components)
+    .await?;
+let compiled = graph.compile(&components)?;
+let rt = RuntimeGraph::load(compiled, &components.artifacts(), config, Perf).await?;
 ```
 
-Loading checks each component against its contract and fails with a named
-error if something doesn't fit. Compiling components is slow, so on a shared
-async executor prepare them first with `PreparedComponent::new` on a blocking
-thread, then call `load_prepared`.
+An `oci://` reference with a digest (`oci://ghcr.io/demo/sensor@sha256:…`)
+names one artifact for good, and is read from the cache once pulled.
+
+Loading checks that each component's bytes target the world its nodes run
+(wit-component's `targets`), and fails with a named error if they don't.
+Compiling components is slow, so on a shared async executor prepare them first
+with `PreparedComponent::new` on a blocking thread, then call `load_prepared`.
 
 ### Precompiled components
 
@@ -44,7 +50,7 @@ compiling on every later load:
 
 ```rust
 // At build time.
-let prepared = PreparedComponent::new(&engine, &contract, wasm)?;
+let prepared = PreparedComponent::new(&engine, &contract, artifact)?;
 std::fs::write("sensor.bin", prepared.serialize()?)?;
 
 // At startup, possibly in a build with no compiler.
@@ -60,7 +66,7 @@ file if it's still good, and otherwise compiles the bytes and replaces it.
 ```rust
 // SAFETY: only we can write to this path.
 let prepared = unsafe {
-    PreparedComponent::load_or_compile(&engine, &contract, wasm, &[], "sensor.bin")
+    PreparedComponent::load_or_compile(&engine, &contract, artifact, &[], "sensor.bin")
 }?;
 ```
 
@@ -106,7 +112,7 @@ Nodes that import capabilities load with `load_with_host`. The simplest host is
 
 ```rust
 let host = Plugins::new().with(Clock)?.with(Store("primary"))?.with(Store("backup"))?;
-let rt = RuntimeGraph::load_with_host(compiled, &wasm, config, Perf, host).await?;
+let rt = RuntimeGraph::load_with_host(compiled, &artifacts, config, Perf, host).await?;
 ```
 
 If a node imports a capability that no plugin provides, loading fails. If

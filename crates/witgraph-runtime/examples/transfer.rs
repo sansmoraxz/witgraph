@@ -5,12 +5,11 @@
 //! cargo run --release -p witgraph-runtime --example transfer [MiB...]
 //! ```
 
-use std::collections::HashMap;
 use std::error::Error;
 use std::time::{Duration, Instant};
 
-use test_components::{BLOB_RELAY, BLOB_SINK, BLOB_SOURCE, Guest};
-use witgraph_runtime::witgraph_ir::{Graph, PortRef};
+use test_components::{BLOB_RELAY, BLOB_SINK, BLOB_SOURCE};
+use witgraph_runtime::witgraph_ir::PortRef;
 use witgraph_runtime::{Perf, RuntimeConfig, RuntimeGraph, TickResult, Val};
 
 #[tokio::main]
@@ -25,28 +24,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         sizes
     };
 
-    let guests = [BLOB_SOURCE, BLOB_RELAY, BLOB_SINK];
-    let contract = |guest: Guest| -> Result<_, witgraph_wit::Error> {
-        Ok(witgraph_wit::load_components(guest.wit)?.remove(0))
-    };
-    let contracts = guests
-        .map(contract)
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()?;
-    let wasm: HashMap<_, &[u8]> = guests
-        .iter()
-        .zip(&contracts)
-        .map(|(g, c)| (c.id.clone(), g.wasm))
-        .collect();
-    let [source, relay, sink] = [0, 1, 2].map(|i| contracts[i].id.clone());
+    let kit = test_components::Kit::new(&[BLOB_SOURCE, BLOB_RELAY, BLOB_SINK]);
+    let wasm = kit.artifacts();
     let port = |node: &str| PortRef::new(node, "blob");
-    let graph = contracts
-        .iter()
-        .fold(Graph::builder("transfer"), |b, c| b.add_component(c))
-        .add_node("source", source)
-        .add_node("a", relay.clone())
-        .add_node("b", relay)
-        .add_node("sink", sink)
+    let graph = kit
+        .builder("transfer")
+        .add_node("source", kit.get(BLOB_SOURCE))
+        .add_node("a", kit.get(BLOB_RELAY))
+        .add_node("b", kit.get(BLOB_RELAY))
+        .add_node("sink", kit.get(BLOB_SINK))
         .connect("source-a", port("source"), port("a"))
         .connect("a-b", port("a"), port("b"))
         .connect("b-sink", port("b"), port("sink"))
@@ -57,7 +43,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let size = (mib * 1024.0 * 1024.0).round() as u32;
         let compiled = graph
             .clone()
-            .compile(&contracts)
+            .compile(&kit.contracts)
             .map_err(|e| format!("{e:?}"))?;
         // Lifting a `list<u8>` costs about 48 bytes of hostcall fuel a
         // byte: the default (4 GiB) stops a list of ~85 MiB leaving a node.

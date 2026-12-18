@@ -5,17 +5,17 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use test_components::{CALC, ECHO, Guest, MATH};
-use witgraph_ir::{ComponentContract, ComponentRef, Graph};
+use test_components::{CALC, ECHO, Guest, Kit, MATH};
+use witgraph_ir::{ComponentContract, ComponentEntry, ComponentName, Graph};
 use witgraph_runtime::{
-    LinkedProvider, LoadError, NoCapabilities, Perf, PreparedComponent, RuntimeConfig, TickResult,
-    Val,
+    Artifact, LinkedProvider, LoadError, NoCapabilities, Perf, PreparedComponent, RuntimeConfig,
+    TickResult, Val,
 };
 
 type RuntimeGraph = witgraph_runtime::RuntimeGraph<Perf>;
 
 fn contract(guest: Guest) -> ComponentContract {
-    witgraph_wit::load_components(guest.wit).unwrap().remove(0)
+    guest.contract()
 }
 
 /// Loads `bytes`, as another process would: on an engine of its own.
@@ -27,7 +27,8 @@ fn reload(contract: &ComponentContract, bytes: &[u8]) -> Result<PreparedComponen
 
 fn saved_echo() -> Vec<u8> {
     let engine = RuntimeConfig::default().new_engine().unwrap();
-    PreparedComponent::new(&engine, &contract(ECHO), ECHO.wasm)
+    let kit = Kit::new(&[ECHO]);
+    PreparedComponent::new(&engine, &contract(ECHO), kit.artifacts()[&ECHO.component()])
         .unwrap()
         .serialize()
         .unwrap()
@@ -70,22 +71,26 @@ async fn a_saved_component_runs_on_a_new_engine() {
 #[tokio::test]
 async fn a_saved_component_keeps_its_links() {
     let calc = contract(CALC);
-    let math: ComponentRef = "test:math/math@0.1.0".parse().unwrap();
+    let math: ComponentName = MATH.component();
     const OPS: &str = "test:math/ops@0.1.0";
     let engine = RuntimeConfig::default().new_engine().unwrap();
+    let kit = Kit::new(&[CALC, MATH]);
+    let artifacts = kit.artifacts();
     let links = [LinkedProvider {
         import: OPS,
         provider: &math,
         bytes: MATH.wasm,
         export: OPS,
+        capabilities: artifacts[&math].capabilities,
     }];
-    let saved = PreparedComponent::linked(&engine, &calc, CALC.wasm, &links)
+    let saved = PreparedComponent::linked(&engine, &calc, artifacts[&CALC.component()], &links)
         .unwrap()
         .serialize()
         .unwrap();
 
     let compiled = Graph::builder("saved")
         .add_component(&calc)
+        .add_component(ComponentEntry::new(math.clone(), "math"))
         .add_node("n", calc.id.clone())
         .link("l", "n", OPS, math.clone(), OPS)
         .build()
@@ -217,9 +222,16 @@ fn load_or_compile(
     path: &Path,
 ) -> Result<PreparedComponent, LoadError> {
     let engine = config.new_engine().unwrap();
-    let contract = contract(if links.is_empty() { ECHO } else { CALC });
+    let guest = if links.is_empty() { ECHO } else { CALC };
+    let contract = contract(guest);
+    let wit = guest.wit_source();
+    let artifact = Artifact {
+        bytes: wasm,
+        wit: &wit,
+        capabilities: &[],
+    };
     // SAFETY: the file comes from `serialize`, or is refused unrun.
-    unsafe { PreparedComponent::load_or_compile(&engine, &contract, wasm, links, path) }
+    unsafe { PreparedComponent::load_or_compile(&engine, &contract, artifact, links, path) }
 }
 
 #[test]
@@ -300,13 +312,14 @@ fn load_or_compile_notices_a_changed_link() {
     let scratch = Scratch::new("link");
     let path = scratch.file();
     let config = RuntimeConfig::default();
-    let math: ComponentRef = "test:math/math@0.1.0".parse().unwrap();
+    let math: ComponentName = MATH.component();
     const OPS: &str = "test:math/ops@0.1.0";
     let link = |bytes| LinkedProvider {
         import: OPS,
         provider: &math,
         bytes,
         export: OPS,
+        capabilities: &[],
     };
     load_or_compile(&config, CALC.wasm, &[link(MATH.wasm)], &path).unwrap();
     let at = modified(&path);
@@ -350,9 +363,16 @@ fn load_or_compile_reports_what_it_cannot_do() {
 
     std::fs::write(&path, b"damaged").unwrap();
     let engine = wasmtime::Engine::default();
+    let kit = Kit::new(&[ECHO]);
     // SAFETY: refused before the file is run.
     let err = unsafe {
-        PreparedComponent::load_or_compile(&engine, &contract(ECHO), ECHO.wasm, &[], &path)
+        PreparedComponent::load_or_compile(
+            &engine,
+            &contract(ECHO),
+            kit.artifacts()[&ECHO.component()],
+            &[],
+            &path,
+        )
     }
     .err()
     .expect("no fuel, no concurrency");

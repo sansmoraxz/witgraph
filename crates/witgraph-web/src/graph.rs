@@ -8,15 +8,16 @@ use std::sync::Arc;
 use futures::FutureExt;
 use futures::channel::oneshot;
 use futures::future::{Either, Shared as SharedFuture};
-use js_sys::{Array, ArrayBuffer, Function, Object, Promise, Reflect, Uint8Array};
+use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
 use sha2::{Digest, Sha256};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, future_to_promise};
-use witgraph_ir::{ComponentContract, ComponentRef, Graph, NodeId, PortKind, PortName, PortRef};
+use witgraph_ir::{ComponentName, Graph, NodeId, PortKind, PortName, PortRef};
 use witgraph_sched::{
     NodeFault, RunShape, RuntimeError, Scheduler, Snapshot, TickResult, TraceEvent,
 };
 
+use crate::component::{self, Entry};
 use crate::executor::{Callbacks, Js, OutputPort, Shared};
 use crate::link::{self, Composed};
 use crate::live::{Live, LiveMode, LiveState};
@@ -30,9 +31,6 @@ type Sched = Scheduler<LiveMode, Js>;
 /// ones are dropped.
 const TRACE_LIMIT: usize = 65_536;
 
-/// The most contracts kept for later loads ([`CONTRACTS`]).
-const CACHED: usize = 32;
-
 #[wasm_bindgen]
 extern "C" {
     // `Promise.resolve`, with its exception caught (see `value.rs`).
@@ -40,27 +38,11 @@ extern "C" {
     fn resolve(value: &JsValue) -> Result<Promise, JsValue>;
 }
 
-/// What a component's contract is made from: the SHA-256 of its bytes and
-/// of its WIT source, and its id as given.
-#[derive(PartialEq, Eq)]
-struct ContractKey {
-    bytes: [u8; 32],
-    wit: Option<[u8; 32]>,
-    id: String,
-}
-
-thread_local! {
-    /// The contracts the latest loads made, latest last: an editor that
-    /// reloads its graph on every edit lowers each component once.
-    static CONTRACTS: RefCell<Vec<(ContractKey, Lowered)>> =
-        const { RefCell::new(Vec::new()) };
-}
-
 pub(crate) fn error(message: impl std::fmt::Display) -> JsError {
     JsError::new(&message.to_string())
 }
 
-fn text(value: &str) -> JsValue {
+pub(crate) fn text(value: &str) -> JsValue {
     JsValue::from_str(value)
 }
 
@@ -89,97 +71,9 @@ fn describe(meta: &witgraph_wit::metadata::ComponentMeta) -> Result<JsValue, JsE
 }
 
 /// `value` as a JavaScript object, through its JSON form.
-fn json(value: &impl serde::Serialize) -> Result<JsValue, JsError> {
+pub(crate) fn json(value: &impl serde::Serialize) -> Result<JsValue, JsError> {
     let json = serde_json::to_string(value).map_err(error)?;
     js_sys::JSON::parse(&json).map_err(|_| error("a value did not convert from JSON"))
-}
-
-/// A component's contract, and what was wrong with it but did not stop it
-/// lowering (see [`witgraph_wit::lower::Lowered::warnings`]).
-#[derive(Clone)]
-struct Lowered {
-    contract: ComponentContract,
-    warnings: Vec<String>,
-}
-
-/// The contract of component `id` with encoded `bytes` (whose SHA-256 is
-/// `digest`) and, if given, the WIT source it was built from: as a load
-/// made it before, else lowered now.
-fn contract(
-    id: &str,
-    bytes: &[u8],
-    digest: [u8; 32],
-    wit: Option<&str>,
-) -> Result<Lowered, JsError> {
-    let key = ContractKey {
-        bytes: digest,
-        wit: wit.map(|wit| Sha256::digest(wit).into()),
-        id: id.to_owned(),
-    };
-    let cached = CONTRACTS.with_borrow_mut(|contracts| {
-        let index = contracts.iter().position(|(k, _)| *k == key)?;
-        let entry = contracts.remove(index);
-        let contract = entry.1.clone();
-        contracts.push(entry);
-        Some(contract)
-    });
-    if let Some(contract) = cached {
-        return Ok(contract);
-    }
-    let contract = lower(id, bytes, wit)?;
-    CONTRACTS.with_borrow_mut(|contracts| {
-        contracts.push((key, contract.clone()));
-        if contracts.len() > CACHED {
-            contracts.remove(0);
-        }
-    });
-    Ok(contract)
-}
-
-/// The contract of component `id`: from its WIT source, against which the
-/// bytes are checked, or else lowered from the bytes. Either way its
-/// outputs' viewers are the bytes' (WIT text declares none).
-fn lower(id: &str, bytes: &[u8], wit: Option<&str>) -> Result<Lowered, JsError> {
-    let id: ComponentRef = id.parse().map_err(error)?;
-    match wit {
-        Some(wit) => {
-            let name = format!("{id}.wit");
-            let mut contract = witgraph_wit::contract_from_str(&name, wit, &id)
-                .map_err(|e| error(format!("the WIT of `{id}`: {e}")))?;
-            let found = witgraph_wit::verify::verify_component(&contract, bytes)
-                .map_err(|e| error(format!("component `{id}`: {e}")))?;
-            for port in &mut contract.outputs {
-                port.viewer = found
-                    .contract
-                    .outputs
-                    .iter()
-                    .find(|p| p.name == port.name)
-                    .and_then(|p| p.viewer.clone());
-            }
-            Ok(Lowered {
-                contract,
-                warnings: found.warnings,
-            })
-        }
-        None => {
-            let lowered = witgraph_wit::lower_component(bytes, &id).map_err(error)?;
-            let contract = lowered.contract;
-            // Without WIT, the bytes' own hash is all there is: a pin
-            // naming another is other bytes than these.
-            if let (Some(pinned), Some(own)) = (&id.content_hash, &contract.id.content_hash)
-                && pinned != own
-            {
-                return Err(error(format!(
-                    "component `{id:#}`: the bytes hash to {own}; pass `wit` to check them \
-                     against the source the pin names"
-                )));
-            }
-            Ok(Lowered {
-                contract,
-                warnings: lowered.warnings,
-            })
-        }
-    }
 }
 
 /// `bytes` as lower-case hex.
@@ -191,24 +85,6 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 /// names an import.
 fn unversioned(name: &str) -> &str {
     name.split_once('@').map_or(name, |(id, _)| id)
-}
-
-/// Lowers the WIT embedded in an encoded component and describes it as the
-/// editor catalog does (`{ id, package, world, content_hash, docs, inputs,
-/// outputs, capabilities, types }`, a port being `{ name, kind,
-/// type_display, handle?, optional, docs?, viewer? }`). `id` names the component
-/// (`namespace:name/world@version`); the result's `id` carries the content
-/// hash computed from the bytes.
-#[wasm_bindgen(js_name = describeComponent)]
-pub fn describe_component(id: &str, bytes: &[u8]) -> Result<JsValue, JsError> {
-    let id: ComponentRef = id.parse().map_err(error)?;
-    let lowered = witgraph_wit::lower_component(bytes, &id).map_err(error)?;
-    let catalog = witgraph_wit::metadata::generate_catalog(std::slice::from_ref(&lowered));
-    let meta = catalog
-        .components
-        .first()
-        .ok_or_else(|| error("the component did not describe"))?;
-    describe(meta)
 }
 
 /// The name jco gives a WIT record field or flag in JavaScript
@@ -249,19 +125,14 @@ impl WebGraph {
     /// Compiles and loads a graph.
     ///
     /// - `graph` is the graph as JSON (`witgraph_ir::Graph`).
-    /// - `components` is an array of `{ id, bytes, wit? }`: every
-    ///   component the graph instantiates, by reference
-    ///   (`namespace:name/world@version`) and encoded component bytes.
-    ///   `wit` is the WIT source text the component was built from (one
-    ///   document, dependencies nested in it): its world's contract is the
-    ///   one a catalog lowered from that source has, the bytes are checked
-    ///   against it as the wasmtime runtime checks them, and the graph
-    ///   resolves against it, so a graph pinning the catalog's content
-    ///   hashes loads. Without it the contract is lowered from the bytes,
-    ///   whose content hash is the bytes' own (only the imports the code
-    ///   uses count). Which entry each node runs is `component(node)`.
-    ///   Contracts are kept for later loads, by the SHA-256 of the bytes
-    ///   and of `wit`.
+    /// - `components` is an array of `{ name, manifest, wit, bytes? }`: every
+    ///   component the graph instantiates, by its name in the graph's
+    ///   component table, its node manifest (JSON), its WIT (as one
+    ///   wasm-encoded package), and its encoded component bytes. What a
+    ///   component is comes from its manifest and WIT alone; its bytes are
+    ///   checked to target each world nodes run of it. Which entry each node
+    ///   runs is `component(node)`. Descriptions and target checks are kept
+    ///   for later loads.
     /// - `callbacks` is `{ run, rebuild, close?, abandon? }`:
     ///   `run(node, inputs)` calls the node's `run` (as jco transpiles it)
     ///   and returns its outputs or a promise of them; `rebuild(node)`
@@ -286,46 +157,31 @@ impl WebGraph {
         };
         let mut contracts = Vec::new();
         let mut warnings = Vec::new();
-        // Per contract, the `components` entry it came from.
-        let mut contract_entry = Vec::new();
-        let mut entries: Vec<(ComponentRef, Vec<u8>)> = Vec::new();
+        let mut entries: Vec<Entry> = Vec::new();
         let mut digests = Vec::new();
-        for (index, entry) in components.iter().enumerate() {
-            let id = Reflect::get(&entry, &text("id"))
-                .ok()
-                .and_then(|id| id.as_string())
-                .ok_or_else(|| error("a component needs an `id`"))?;
-            // `isView` sees through no proxy: what passes copies out
-            // without calling back into JavaScript.
-            let bytes = Reflect::get(&entry, &text("bytes"))
-                .ok()
-                .filter(ArrayBuffer::is_view)
-                .and_then(|bytes| bytes.dyn_into::<Uint8Array>().ok())
-                .ok_or_else(|| error(format!("component `{id}` needs `bytes`")))?
-                .to_vec();
-            let wit = Reflect::get(&entry, &text("wit"))
-                .ok()
-                .and_then(|wit| wit.as_string());
-            let digest: [u8; 32] = Sha256::digest(&bytes).into();
-            let component: ComponentRef = id.parse().map_err(error)?;
-            // A provider is not a node: it has no `node` export, so no
-            // contract. An entry that only links name is composed in, not
-            // lowered as a node.
-            let provider_only = graph.links.iter().any(|l| l.provider.matches(&component))
-                && !graph.components.iter().any(|c| c.matches(&component));
-            if !provider_only {
-                let lowered = contract(&id, &bytes, digest, wit.as_deref())?;
-                warnings.extend(
-                    lowered
-                        .warnings
-                        .into_iter()
-                        .map(|w| format!("component `{id}`: {w}")),
-                );
-                contracts.push(lowered.contract);
-                contract_entry.push(index);
+        for entry in components.iter() {
+            let entry = component::entry(&entry)?;
+            if entries.iter().any(|e| e.name == entry.name) {
+                return Err(error(format!("component `{}` is given twice", entry.name)));
             }
-            digests.push(hex(&digest));
-            entries.push((component, bytes));
+            warnings.extend(
+                entry
+                    .described
+                    .warnings
+                    .iter()
+                    .map(|w| format!("component `{}`: {w}", entry.name)),
+            );
+            contracts.extend(entry.described.worlds.iter().map(|w| w.contract.clone()));
+            let digest = entry
+                .bytes
+                .as_deref()
+                .map(|bytes| {
+                    let digest: [u8; 32] = Sha256::digest(bytes).into();
+                    hex(&digest)
+                })
+                .unwrap_or_default();
+            digests.push(digest);
+            entries.push(entry);
         }
         let compiled = graph.compile(&contracts).map_err(|failure| {
             let diagnostics: Vec<String> = failure
@@ -338,18 +194,18 @@ impl WebGraph {
                 diagnostics.join("\n")
             ))
         })?;
-        // Among entries with one contract, compilation binds the first.
-        let mut first_of: HashMap<&ComponentRef, usize> = HashMap::new();
-        for (index, contract) in contracts.iter().enumerate() {
-            first_of.entry(&contract.id).or_insert(index);
-        }
+        let index_of: HashMap<&ComponentName, usize> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (&entry.name, index))
+            .collect();
         let mut node_components = HashMap::new();
         for node in compiled.nodes() {
-            let index = first_of
-                .get(&node.contract.id)
-                .and_then(|&index| u32::try_from(contract_entry[index]).ok())
+            let index = *index_of
+                .get(&node.contract.id.component)
                 .ok_or_else(|| error(format!("node `{}` has no component", node.node.id)))?;
-            node_components.insert(node.node.id.clone(), index);
+            component::check_targets(&entries[index], &node.contract.id.world)?;
+            node_components.insert(node.node.id.clone(), u32::try_from(index).map_err(error)?);
         }
         let linked = link::compose_links(&compiled, &entries, &node_components)?;
 
