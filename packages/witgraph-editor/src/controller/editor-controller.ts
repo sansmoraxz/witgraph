@@ -1,13 +1,17 @@
 import {
+  type BreakpointScope,
   type Contract,
   describeComponent,
+  endWorker,
+  init,
+  type LineDebugger,
+  type LineStop,
   type PortValues,
-  Session,
-  type SessionOptions,
+  RemoteSession,
+  type SessionWorker,
 } from 'witgraph-loader';
 import { NODE_HEADER_HEIGHT } from '../components/styles.ts';
 import { weight } from '../util/weight.ts';
-import { viewerFor } from '../viewers/registry.ts';
 import { autoLayout, type LayoutEdge, type LayoutNode } from './layout.ts';
 import type {
   BreakpointState,
@@ -21,6 +25,7 @@ import type {
   GraphJsonConnection,
   GraphJsonNode,
   GraphJsonPortRef,
+  LineBreakpoint,
   NodeState,
   NodeVisual,
   OutputView,
@@ -28,9 +33,20 @@ import type {
   SavedSnapshot,
   TraceEntry,
 } from './types.ts';
-import { describeHandle, nodeSize, nodeVisual, portVisual } from './visual.ts';
+import { nodeSize, nodeVisual, portVisual } from './visual.ts';
 
 const MAX_TRACE_ENTRIES = 1000;
+/** How long a stopped worker has to answer, before it is taken to be stuck and ended. */
+const STOP_GRACE_MS = 2000;
+/** How often phases are brought up to date during a pause. */
+const PAUSED_WATCH_MS = 50;
+
+/** How long a step waits for its node's `run`, before leaving it running. */
+const STEP_GRACE_MS = 250;
+
+/** The same, for the rest of a node stopped in its code: what is left of it can take longer. */
+const NEXT_NODE_GRACE_MS = 5000;
+
 /**
  * The longest a tick runs before it is interrupted: work that never ends (an
  * endless stream) carries on into the next tick, and the rest of the graph
@@ -57,10 +73,8 @@ interface Observation {
   recent: unknown[];
   count: number;
   pending: boolean;
-  /** Value outputs only: the tick its latest value was recorded at. */
-  tick: number;
-  /** Whether `latest` is ours to dispose: a reference a viewer kept. */
-  kept: boolean;
+  /** Value and handle outputs only: the node run version its latest value came from. */
+  version: number;
   bytes: number;
 }
 
@@ -76,23 +90,21 @@ function sameResource(a: PortVisual, b: PortVisual): boolean {
   );
 }
 
-/** Disposes what a viewer kept of an output's latest item. */
-function release(seen: Observation): void {
-  if (!seen.kept) return;
-  seen.kept = false;
-  const kept = seen.latest as Partial<Disposable> | null | undefined;
-  try {
-    kept?.[Symbol.dispose]?.();
-  } catch (error) {
-    console.error('disposing what a viewer kept threw:', error);
-  }
-}
-
 /** The most edits undo goes back over. */
 const MAX_UNDO = 50;
 
 export class EditorController extends EventTarget {
-  #session: Session | null = null;
+  #session: RemoteSession | null = null;
+  /** What sessions run in: made as the first needs it, and ended with the controller. */
+  #worker: SessionWorker | null = null;
+  /** A stop being seen through, which may take a new worker. */
+  #stopping: Promise<void> | null = null;
+  /** Where a guest is stopped on a line. The worker answers nothing until it goes on. */
+  #lineStop: LineStop | null = null;
+  /** The line breakpoints set, kept here as each session starts with none. */
+  #lineBreakpoints: LineBreakpoint[] = [];
+  /** By file, its text as asked of `sources` once per load. */
+  #sourceTexts = new Map<string, Promise<string | undefined>>();
   #originalOptions: EditorLoadOptions | null = null;
   #graphJson: GraphJson | null = null;
   #dirty = false;
@@ -106,9 +118,22 @@ export class EditorController extends EventTarget {
 
   #breakpoints = new Set<string>();
   #stopResolve: (() => void) | null = null;
-  #breakpointResolve: (() => void) | null = null;
-  #pausedNode: string | null = null;
-  #breakpointState: BreakpointState | null = null;
+  /**
+   * The nodes waiting to run, in the order they reached that point: several can at once.
+   * Each is at a breakpoint, or held for the next step.
+   */
+  #held: (BreakpointState & { resume: () => void; breakpoint: boolean })[] = [];
+  /** Whether nodes are held before they run, one step at a time, or only at breakpoints. */
+  #stepping = false;
+  /** The node a step let go of, until it has returned or is left running. */
+  #stepRunning: string | null = null;
+  #stepTimer: ReturnType<typeof setTimeout> | undefined;
+  /** What `step` waits on: settled at the next pause, or when the run ends. */
+  #stopWaiters: (() => void)[] = [];
+  /** The run under way, of `run`, `step` or `restart`. */
+  #runLoop: Promise<void> | null = null;
+  /** Whether phases are being kept true during a pause (`#watchWhilePaused`). */
+  #watchingPause = false;
 
   #tickCount = 0;
   /** Per node and output, what it carried: see {@link observe}. */
@@ -163,10 +188,11 @@ export class EditorController extends EventTarget {
     return this.#graphJson ?? {};
   }
   get pausedNode(): string | null {
-    return this.#pausedNode;
+    return this.#held[0]?.node ?? this.#lineStop?.node ?? null;
   }
   get breakpointState(): BreakpointState | null {
-    return this.#breakpointState;
+    const [first] = this.#held;
+    return first ? { node: first.node, inputs: first.inputs } : null;
   }
   get lastRunDurationMs(): number | null {
     return this.#lastRunDurationMs;
@@ -243,43 +269,24 @@ export class EditorController extends EventTarget {
   }
 
   /**
-   * What an output has carried: its latest value and those before it, as a
-   * node's preview shows them. A Value output's latest is read from the
-   * scheduler, so it is current even mid-tick.
+   * What an output has carried, as recorded so far: its latest value and those
+   * before it, as a node's preview shows them.
    */
   observe(node: string, port: string): OutputView {
     const kind = this.#nodes.get(node)?.outputs.find((p) => p.name === port)?.kind ?? 'value';
     const seen = this.#observed.get(node)?.get(port);
-    const view: OutputView = {
+    return {
       kind,
       latest: seen?.latest,
       recent: seen?.recent ?? [],
       count: seen?.count ?? 0,
       pending: seen?.pending ?? false,
     };
-    if ((kind === 'value' || kind === 'handle') && this.#session) {
-      // The latched value itself, not a copy: another one is a new value.
-      let latest: unknown;
-      try {
-        latest = this.#session.graph.readOutput(node, port);
-      } catch {}
-      if (latest !== undefined && latest !== seen?.latest) {
-        // Mid-tick, the value so far is not recorded yet: show it last.
-        view.latest = latest;
-        view.recent = [...view.recent, latest];
-      }
-    }
-    return view;
   }
 
   /** What an output carried last: {@link observe}'s `latest`. */
   latestOutput(node: string, port: string): unknown {
     return this.observe(node, port).latest;
-  }
-
-  /** The resource an output carries, if it carries one. */
-  #resourceOf(node: string, port: string): string | undefined {
-    return this.#nodes.get(node)?.outputs.find((p) => p.name === port)?.handle?.resource;
   }
 
   /** The record of what `node`'s `port` carried, made on first use. */
@@ -293,9 +300,8 @@ export class EditorController extends EventTarget {
         recent: [],
         count: 0,
         pending: false,
-        tick: -1,
+        version: 0,
         bytes: 0,
-        kept: false,
       };
       ports.set(port, seen);
     }
@@ -313,31 +319,26 @@ export class EditorController extends EventTarget {
   }
 
   /**
-   * Records a handle a stream or future carried. It is its reader's, and may
-   * be gone by the time anything is drawn, so what stays is what the preview's
-   * viewer keeps of it, or else a description. No history: each would hold on
-   * to what the handle holds.
+   * Records what the worker showed of a handle: what the output's view read, or a
+   * description. No history: each would hold on to what it read.
    */
-  #recordHandle(node: string, port: string, item: unknown, resource: string): void {
-    const visual = this.#nodes.get(node);
-    const viewer = visual?.preview?.port === port ? viewerFor(visual.preview.viewer) : undefined;
-    const kept = viewer?.keep?.(item);
+  #recordHandle(node: string, port: string, shown: unknown, count: number): void {
     const seen = this.#observation(node, port);
-    release(seen);
-    seen.latest = kept ?? describeHandle(item, resource);
-    seen.kept = kept !== undefined;
-    seen.recent = [seen.latest];
+    seen.latest = shown;
+    seen.recent = [shown];
     seen.pending = false;
-    seen.count += 1;
+    seen.count += count;
     this.#dispatch('output-changed');
   }
 
-  /** Forgets what outputs carried, disposing what was kept of it. */
+  /** Forgets what outputs carried. */
   #forgetObserved(node?: string): void {
-    const nodes = node === undefined ? [...this.#observed.values()] : [this.#observed.get(node)];
-    for (const ports of nodes) for (const seen of ports?.values() ?? []) release(seen);
-    if (node === undefined) this.#observed.clear();
-    else this.#observed.delete(node);
+    if (node === undefined) {
+      this.#observed.clear();
+      this.#waves.clear();
+    } else {
+      this.#observed.delete(node);
+    }
   }
 
   /** Records a value `node`'s `port` carried, within the history's bounds. */
@@ -509,6 +510,7 @@ export class EditorController extends EventTarget {
   setPreview(nodeId: string, port: string | null): void {
     if (port === null) this.removeNodeAttr(nodeId, 'editor.preview');
     else this.setNodeAttr(nodeId, 'editor.preview', port);
+    if (port !== 'none') this.#pullSoon();
   }
 
   /** Resizes a node (an undoable edit); its preview region takes the height. */
@@ -593,10 +595,17 @@ export class EditorController extends EventTarget {
       this.#injectedValues.delete(oldId);
       this.#injectedValues.set(newId, injected);
     }
+    // A line breakpoint of the node is its still: the session is made again, and armed with it.
+    for (const breakpoint of this.#lineBreakpoints) {
+      if (breakpoint.scope !== 'every-node' && breakpoint.scope.node === oldId) {
+        breakpoint.scope = { node: newId };
+      }
+    }
     // Update breakpoints
     if (this.#breakpoints.has(oldId)) {
       this.#breakpoints.delete(oldId);
       this.#breakpoints.add(newId);
+      this.#sendHolds();
     }
     // Update output history and the streams' latest items
     const observed = this.#observed.get(oldId);
@@ -771,6 +780,7 @@ export class EditorController extends EventTarget {
   async importBundle(json: string): Promise<void> {
     if (this.#locked()) return;
     const prev = this.#originalOptions;
+    if (!prev) throw new Error('no session loaded');
     const bundle = JSON.parse(json) as {
       version: number;
       graph: GraphJson;
@@ -786,9 +796,9 @@ export class EditorController extends EventTarget {
     await this.load({
       graph: bundle.graph,
       components,
-      wasm: prev?.wasm,
-      capabilities: prev?.capabilities,
-      mocks: prev?.mocks,
+      wasm: prev.wasm,
+      worker: prev.worker,
+      mocks: prev.mocks,
     });
   }
 
@@ -825,20 +835,32 @@ export class EditorController extends EventTarget {
   // -- Session lifecycle ------------------------------------------------------
 
   async load(options: EditorLoadOptions): Promise<void> {
+    if (this.#originalOptions?.worker !== options.worker) this.#endWorker();
     this.#originalOptions = options;
     const graphJson: GraphJson =
       typeof options.graph === 'string'
         ? (JSON.parse(options.graph) as GraphJson)
         : structuredClone(options.graph);
     this.#graphJson = graphJson;
+    // The catalog reads components on this thread, the session in its worker.
+    await init(options.wasm);
     await this.#createSession(graphJson);
     this.#mode = 'idle';
     this.#dispatch('state-changed');
   }
 
+  /** Ends the worker, if it can be: one that cannot is used again. */
+  #endWorker(): void {
+    if (this.#worker && endWorker(this.#worker)) this.#worker = null;
+  }
+
   dispose(): void {
     this.#session?.dispose();
     this.#session = null;
+    this.#endWorker();
+    this.#lineStop = null;
+    this.#lineBreakpoints = [];
+    this.#sourceTexts.clear();
     this.#islands = [];
     this.#warned.clear();
     this.#nodes.clear();
@@ -850,10 +872,11 @@ export class EditorController extends EventTarget {
     this.#graphJson = null;
     this.#dirty = false;
     this.#stopResolve = null;
-    this.#breakpointResolve = null;
-    this.#pausedNode = null;
-    this.#breakpointState = null;
+    this.#held = [];
+    this.#endStepping();
     this.#tickCount = 0;
+    this.#nodeVersion.clear();
+    this.#observedSent = '';
     this.#forgetObserved();
     this.#injectedValues.clear();
     this.#undoStack.length = 0;
@@ -885,65 +908,237 @@ export class EditorController extends EventTarget {
 
   // -- Execution --------------------------------------------------------------
 
+  /** Runs until a breakpoint, or until the graph settles or is stopped. Paused, continues. */
   async run(): Promise<void> {
-    try {
-      if (this.#dirty || !this.#session) await this.#reload();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.#pushError(`Cannot run: ${msg}`);
-      this.#mode = 'error';
-      this.#dispatch('state-changed');
+    if (this.#mode === 'paused') {
+      this.resumeBreakpoint();
       return;
     }
-    if (!this.#session) {
-      this.#pushError('Cannot run: graph does not compile');
-      this.#mode = 'error';
-      this.#dispatch('state-changed');
-      return;
-    }
-
-    this.#mode = 'running';
-    this.#lastRunDurationMs = null;
-    this.#lastRunTicks = 0;
-    this.#stopRequested = false;
-    this.#rerunCancelled();
-    this.#dispatch('state-changed');
-
-    const startTime = performance.now();
-    let ticks = 0;
-    try {
-      // Until the graph settles or is stopped: a graph with an endless
-      // stream or a feedback loop runs until it is stopped.
-      for (;;) {
-        const started = performance.now();
-        const result = await this.#tick();
-        ticks++;
-        if (result === 'idle' || result === 'stopped') break;
-        if (result === 'aborted') {
-          this.#mode = 'error';
-          break;
-        }
-        // The next tick starts a frame later at the soonest, and no sooner
-        // than the tick rate allows (read each frame: it may change).
-        do await nextFrame();
-        while (!this.#stopRequested && performance.now() - started < this.#tickInterval);
-        // Stopped between two ticks: `stop` already shut the graph down.
-        if (this.#stopRequested) break;
-      }
-    } catch (err) {
-      this.#mode = 'error';
-      const msg = err instanceof Error ? err.message : String(err);
-      this.#pushError(`Run failed: ${msg}`);
-    } finally {
-      const mode = this.#mode as EditorMode;
-      if (mode === 'running' || mode === 'paused') this.#mode = 'idle';
-      this.#lastRunDurationMs = performance.now() - startTime;
-      this.#lastRunTicks = ticks;
-      this.#dispatch('state-changed');
-    }
+    if (this.#mode === 'running') return;
+    this.#setStepping(false);
+    await this.#startRun('run');
+    await this.#runLoop;
   }
 
+  /**
+   * Runs one node, and pauses before the next. From a stopped graph this pauses before its
+   * first; past the last node, the next step starts over from the top. Resolves at the
+   * next pause, or once the run is over.
+   */
   async step(): Promise<void> {
+    if (this.#mode === 'running') return;
+    if (this.#lineStop) {
+      // Stopped in a node's code: the rest of that node is the node to run.
+      this.#stepRunning = this.#lineStop.node ?? null;
+      this.#setStepping(true);
+      const stopped = this.#nextStop();
+      this.#goOnFromLine((lines) => lines.resume());
+      if (this.#stepRunning !== null) {
+        const node = this.#stepRunning;
+        clearTimeout(this.#stepTimer);
+        this.#stepTimer = setTimeout(() => this.#stepReturned(node), NEXT_NODE_GRACE_MS);
+      }
+      await stopped;
+      return;
+    }
+    if (this.#mode === 'paused') {
+      const held = this.#held.shift();
+      if (!held) return;
+      this.#setStepping(true);
+      this.#stepRunning = held.node;
+      this.#mode = 'running';
+      // A run that never returns, reading an endless stream, must not end the stepping.
+      clearTimeout(this.#stepTimer);
+      this.#stepTimer = setTimeout(() => this.#stepReturned(held.node), STEP_GRACE_MS);
+      const stopped = this.#nextStop();
+      held.resume();
+      this.#dispatch('state-changed');
+      await stopped;
+      return;
+    }
+    this.#setStepping(true);
+    const stopped = this.#nextStop();
+    await this.#startRun('step');
+    await stopped;
+  }
+
+  /** Goes on from a line to the next in this function, or its caller if it returns. */
+  async stepOver(): Promise<void> {
+    if (this.#lineStop) return this.#stepLine((lines) => lines.stepOver());
+  }
+
+  /** Goes on from a line: into a call, if the line makes one, and stops at the next line. */
+  async stepIn(): Promise<void> {
+    if (this.#lineStop) return this.#stepLine((lines) => lines.stepIn());
+    // From a node about to run, into its code.
+    if (this.#mode !== 'paused' || this.#held.length === 0) return;
+    this.#session?.lines?.pause();
+    return this.step();
+  }
+
+  /** Goes on from a line until its function has returned. */
+  async stepOut(): Promise<void> {
+    if (this.#lineStop) return this.#stepLine((lines) => lines.stepOut());
+  }
+
+  /** Lets go of the guest stopped on a line, and settles at its next stop. */
+  async #stepLine(go: (lines: LineDebugger) => void): Promise<void> {
+    const stopped = this.#nextStop();
+    this.#goOnFromLine(go);
+    // With no run to end it, a step that finds no line has nothing else to settle it.
+    if (!this.#runLoop && !this.#ticking) this.#settleStopWaiters();
+    await stopped;
+  }
+
+  #goOnFromLine(go: (lines: LineDebugger) => void): void {
+    const lines = this.#session?.lines;
+    this.#lineStop = null;
+    this.#mode = this.#runLoop || this.#ticking ? 'running' : 'idle';
+    if (lines) go(lines);
+    this.#dispatch('state-changed');
+  }
+
+  /** Whether any guest of the graph can be stopped on a line. */
+  get lineFiles(): readonly string[] {
+    return this.#session?.lines?.files ?? [];
+  }
+
+  /**
+   * Of {@link lineFiles}, those of `node`'s guest, links composed into it included. Two nodes of
+   * one component have the same.
+   */
+  lineFilesOf(node: string): readonly string[] {
+    return this.#session?.lines?.filesOf(node) ?? [];
+  }
+
+  /** The lines of `file` with code. */
+  linesOf(file: string): readonly number[] {
+    return this.#session?.lines?.lines(file) ?? [];
+  }
+
+  /** Where a guest is stopped on a line, if one is. */
+  get lineStop(): LineStop | null {
+    return this.#lineStop;
+  }
+
+  /** The line breakpoints set in `file`, one at most on a line: of a node, or of every node. */
+  lineBreakpoints(file: string): readonly LineBreakpoint[] {
+    return this.#lineBreakpoints
+      .filter((breakpoint) => breakpoint.file === file)
+      .map((breakpoint) => ({ ...breakpoint }));
+  }
+
+  /** The breakpoint on `line` of `file`, or the next line with code, if one is set. */
+  lineBreakpointAt(file: string, line: number): LineBreakpoint | undefined {
+    const actual = this.linesOf(file).find((candidate) => candidate >= line);
+    const found = this.#lineBreakpoints.find(
+      (breakpoint) => breakpoint.file === file && breakpoint.line === actual,
+    );
+    return found && { ...found };
+  }
+
+  /**
+   * What a click on a line in the Source panel sets: a breakpoint in every node that runs the
+   * line (`'every-node'`, the default, as in most debuggers), or only in the node whose source
+   * is on show (`'node'`). The panel's menu offers the other either way.
+   */
+  breakpointClickScope: 'every-node' | 'node' = 'every-node';
+
+  /**
+   * As a click in a debugger's gutter: takes away the breakpoint on `line` of `file`, or the next
+   * line with code, whichever nodes it stops, or with none there sets one that stops every node.
+   */
+  toggleLineBreakpoint(file: string, line: number): void {
+    this.setLineBreakpoint(file, line, this.lineBreakpointAt(file, line) ? null : 'every-node');
+  }
+
+  /**
+   * Puts a breakpoint on `line` of `file`, or the next line with code, stopping the nodes `scope`
+   * says, in place of any there: with `null`, takes it away. A guest that is running sees it at
+   * once.
+   */
+  setLineBreakpoint(file: string, line: number, scope: BreakpointScope | null): void {
+    const lines = this.#session?.lines;
+    const actual = this.linesOf(file).find((candidate) => candidate >= line);
+    if (!lines || actual === undefined) return;
+    const at = this.#lineBreakpoints.findIndex(
+      (breakpoint) => breakpoint.file === file && breakpoint.line === actual,
+    );
+    if (at >= 0) {
+      lines.clearBreakpoint(this.#lineBreakpoints[at].scope, file, actual);
+      this.#lineBreakpoints.splice(at, 1);
+    }
+    if (scope !== null) {
+      this.#lineBreakpoints.push({ scope, file, line: actual });
+      lines.setBreakpoint(scope, file, actual);
+    }
+    this.#dispatch('state-changed');
+  }
+
+  /** Gives the session the breakpoints: each starts with none, and a stop clears them. */
+  #armLineBreakpoints(): void {
+    const lines = this.#session?.lines;
+    if (!lines) return;
+    for (const { scope, file, line } of this.#lineBreakpoints)
+      lines.setBreakpoint(scope, file, line);
+  }
+
+  /** The text of a source file, if the host can say. */
+  sourceOf(file: string): Promise<string | undefined> {
+    let text = this.#sourceTexts.get(file);
+    if (!text) {
+      const asked = this.#originalOptions?.sources;
+      text = Promise.resolve(asked?.(file)).catch(() => undefined);
+      this.#sourceTexts.set(file, text);
+    }
+    return text;
+  }
+
+  /** Stops holding anything but breakpoints from the next node on, and goes on. */
+  resumeBreakpoint(): void {
+    if (this.#mode !== 'paused') return;
+    this.#setStepping(false);
+    if (this.#lineStop) {
+      this.#goOnFromLine((lines) => lines.resume());
+      this.#showStop();
+      return;
+    }
+    this.#stepRunning = null;
+    clearTimeout(this.#stepTimer);
+    // The node paused at goes on, as does any only held for a step. Another at a breakpoint
+    // of its own is the next stop.
+    const [first, ...rest] = this.#held;
+    const staying = rest.filter((held) => held.breakpoint);
+    const going = [first, ...rest.filter((held) => !held.breakpoint)];
+    this.#held = staying;
+    for (const held of going) held?.resume();
+    this.#mode = staying.length > 0 ? 'paused' : 'running';
+    this.#showStop();
+    this.#dispatch('state-changed');
+  }
+
+  /** Holds each node from the next on, as a step would. What is running goes on. */
+  pause(): void {
+    if (this.#mode !== 'running' || !this.#runLoop) return;
+    this.#setStepping(true);
+    this.#mode = 'paused';
+    // Or at the next line of what is running, even if it is spinning.
+    this.#session?.lines?.pause();
+    this.#showStop();
+    this.#dispatch('state-changed');
+  }
+
+  /** Stops what is running and runs the graph again from the top, keeping its inputs. */
+  async restart(): Promise<void> {
+    await this.stop();
+    await this.#runLoop;
+    await this.run();
+  }
+
+  /** One tick, at most a slice long, whatever runs in it: no node is held for a step. */
+  async tick(): Promise<void> {
+    if (this.#mode === 'running' || this.#mode === 'paused') return;
+    await this.#stopping;
     try {
       if (this.#dirty || !this.#session) await this.#reload();
     } catch (err) {
@@ -967,8 +1162,7 @@ export class EditorController extends EventTarget {
 
     const startTime = performance.now();
     try {
-      // One tick, at most a slice long: what is still running carries on
-      // until the next tick, or until Stop.
+      // What is still running carries on until the next tick, or until Stop.
       if ((await this.#tick()) === 'aborted') this.#mode = 'error';
     } catch (err) {
       this.#mode = 'error';
@@ -980,7 +1174,230 @@ export class EditorController extends EventTarget {
 
     const mode = this.#mode as EditorMode;
     if (mode === 'running' || mode === 'paused') this.#mode = 'idle';
+    this.#settleStopWaiters();
     this.#dispatch('state-changed');
+  }
+
+  /** A guest has stopped on a line: shows where. */
+  #stopOnLine(stop: LineStop): void {
+    clearTimeout(this.#stepTimer);
+    this.#stepRunning = null;
+    this.#lineStop = stop;
+    this.#mode = 'paused';
+    if (stop.node) {
+      this.#selectedNode = stop.node;
+      this.#selectedEdge = null;
+    }
+    this.#pollState();
+    this.#settleStopWaiters();
+    this.#dispatch('state-changed');
+    this.#watchWhilePaused();
+  }
+
+  #warnOfNoLines(): void {
+    const message =
+      'Guests cannot be stopped on source lines here: that needs shared memory, so a page ' +
+      'served with Cross-Origin-Opener-Policy: same-origin and ' +
+      'Cross-Origin-Embedder-Policy: require-corp';
+    if (this.#warned.has(message)) return;
+    this.#warned.add(message);
+    this.#traceEvents.push({ event: 'warning', message, timestamp: performance.now() });
+    this.#dispatch('trace-event');
+  }
+
+  /** Whether each node is held before it runs, or only those with a breakpoint. */
+  #setStepping(on: boolean): void {
+    this.#stepping = on;
+    this.#sendHolds();
+    // Directly too: a worker stopped on a line reads no message.
+    this.#session?.lines?.holdNodes(on);
+  }
+
+  /** Tells the worker whose runs wait for this thread: the others do not. */
+  #sendHolds(): void {
+    this.#session?.holdAt(this.#holds());
+  }
+
+  #holds(): string[] | 'all' {
+    return this.#stepping ? 'all' : [...this.#breakpoints];
+  }
+
+  /** The stream and future outputs looked at last told to the worker. */
+  #observedSent = '';
+
+  /** Tells the worker which outputs to send what they carry: nothing else crosses. */
+  #sendObserved(): void {
+    const session = this.#session;
+    if (!session) return;
+    const ports: [string, string][] = [];
+    for (const [id, visual] of this.#nodes) {
+      for (const port of visual.outputs) {
+        if (port.kind !== 'stream' && port.kind !== 'future') continue;
+        if (this.isObserved(id, port.name)) ports.push([id, port.name]);
+      }
+    }
+    const sent = JSON.stringify(ports);
+    if (sent === this.#observedSent) return;
+    this.#observedSent = sent;
+    session.observeOnly(ports);
+  }
+
+  /** Starts the run loop, once the graph is loaded. */
+  async #startRun(what: 'run' | 'step'): Promise<void> {
+    const name = what === 'run' ? 'run' : 'step';
+    await this.#stopping;
+    try {
+      if (this.#dirty || !this.#session) await this.#reload();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.#pushError(`Cannot ${name}: ${msg}`);
+      this.#mode = 'error';
+      this.#endStepping();
+      this.#dispatch('state-changed');
+      return;
+    }
+    if (!this.#session) {
+      this.#pushError(`Cannot ${name}: graph does not compile`);
+      this.#mode = 'error';
+      this.#endStepping();
+      this.#dispatch('state-changed');
+      return;
+    }
+
+    this.#mode = 'running';
+    this.#lastRunDurationMs = null;
+    this.#lastRunTicks = 0;
+    this.#stopRequested = false;
+    this.#rerunCancelled();
+    this.#dispatch('state-changed');
+    this.#runLoop = this.#runTicks(name).finally(() => {
+      this.#runLoop = null;
+    });
+  }
+
+  async #runTicks(name: string): Promise<void> {
+    const startTime = performance.now();
+    let ticks = 0;
+    try {
+      // Until the graph settles or is stopped: a graph with an endless
+      // stream or a feedback loop runs until it is stopped.
+      for (;;) {
+        const started = performance.now();
+        const result = await this.#tick();
+        ticks++;
+        if (result === 'idle' && ticks === 1 && !this.#stopRequested) {
+          // Nothing was owed, so the graph had finished: this starts it again, as running
+          // a finished program would, or breakpoints and steps would have nothing to stop at.
+          this.#rerunAll();
+          continue;
+        }
+        if (result === 'idle' || result === 'stopped') break;
+        if (result === 'aborted') {
+          this.#mode = 'error';
+          break;
+        }
+        // The next tick starts a frame later at the soonest, and no sooner
+        // than the tick rate allows (read each frame: it may change).
+        do await nextFrame();
+        while (!this.#stopRequested && performance.now() - started < this.#tickInterval);
+        // Stopped between two ticks: `stop` already shut the graph down.
+        if (this.#stopRequested) break;
+      }
+    } catch (err) {
+      this.#mode = 'error';
+      const msg = err instanceof Error ? err.message : String(err);
+      this.#pushError(`${name === 'run' ? 'Run' : 'Step'} failed: ${msg}`);
+    } finally {
+      const mode = this.#mode as EditorMode;
+      if (mode === 'running' || mode === 'paused') this.#mode = 'idle';
+      this.#endStepping();
+      this.#lastRunDurationMs = performance.now() - startTime;
+      this.#lastRunTicks = ticks;
+      this.#dispatch('state-changed');
+    }
+  }
+
+  /** Every node owes a run, on the inputs it has. */
+  #rerunAll(): void {
+    for (const id of this.#nodes.keys()) {
+      try {
+        this.#session?.graph.rerun(id);
+      } catch {}
+    }
+  }
+
+  /** Settled at the next pause, or when the run is over. */
+  #nextStop(): Promise<void> {
+    return new Promise((resolve) => this.#stopWaiters.push(resolve));
+  }
+
+  #settleStopWaiters(): void {
+    for (const resolve of this.#stopWaiters.splice(0)) resolve();
+  }
+
+  #endStepping(): void {
+    this.#setStepping(false);
+    this.#stepRunning = null;
+    clearTimeout(this.#stepTimer);
+    this.#settleStopWaiters();
+  }
+
+  /** The node a step let go of has returned, or is left running. */
+  #stepReturned(node: string): void {
+    if (this.#stepRunning !== node) return;
+    this.#stepRunning = null;
+    clearTimeout(this.#stepTimer);
+    this.#showStop();
+    // The scheduler starts what comes next just after this. If nothing does, as with only
+    // streams left running, the step is over all the same.
+    if (this.#held.length === 0) {
+      this.#pollState();
+      this.#dispatch('state-changed');
+      this.#stepTimer = setTimeout(() => this.#settleStopWaiters(), STEP_GRACE_MS);
+    }
+  }
+
+  /** If a node waits to run and no step is under way, pauses there, and shows it. */
+  #showStop(): void {
+    if (this.#stepRunning !== null) return;
+    const [first] = this.#held;
+    if (!first) return;
+    // Stopped here first: a pause asked for has what it asked for.
+    this.#session?.lines?.cancelPause();
+    clearTimeout(this.#stepTimer);
+    this.#mode = 'paused';
+    this.#selectedNode = first.node;
+    this.#selectedEdge = null;
+    this.#pollState();
+    this.#settleStopWaiters();
+    this.#dispatch('state-changed');
+    this.#watchWhilePaused();
+  }
+
+  /**
+   * Paused, a tick is held open, and no tick ending brings phases up to date, though what is
+   * not held goes on and finishes: keeps them true until the pause is over.
+   */
+  #watchWhilePaused(): void {
+    const session = this.#session;
+    if (this.#watchingPause || !session) return;
+    this.#watchingPause = true;
+    const watch = () => {
+      if (session !== this.#session || this.#mode !== 'paused') {
+        this.#watchingPause = false;
+        return;
+      }
+      const phases = () => [...this.#nodes.values()].map((node) => node.phase).join();
+      const before = phases();
+      this.#pollState();
+      if (phases() !== before) {
+        this.#dispatch('state-changed');
+      }
+      const timer = setTimeout(watch, PAUSED_WATCH_MS) as { unref?: () => void };
+      timer.unref?.();
+    };
+    const timer = setTimeout(watch, 0) as { unref?: () => void };
+    timer.unref?.();
   }
 
   /**
@@ -1002,12 +1419,18 @@ export class EditorController extends EventTarget {
     const slice = new Promise<void>((resolve) => {
       timer = setTimeout(resolve, sliceMs);
     });
+    // Told first, so that the tick's first runs are seen.
+    this.#sendObserved();
     this.#ticking = true;
-    let result: Awaited<ReturnType<Session['tick']>>['result'];
+    let result: Awaited<ReturnType<RemoteSession['tick']>>['result'];
     try {
       // Paused at a breakpoint, a tick ends only when resumed or stopped.
       const stop = Promise.race([stopped, slice.then(() => this.#paused())]);
       result = (await session.tick(stop)).result;
+    } catch (error) {
+      // Its worker was ended, for not stopping.
+      if (this.#session !== session) return 'stopped';
+      throw error;
     } finally {
       this.#ticking = false;
       this.#stopResolve = null;
@@ -1017,6 +1440,7 @@ export class EditorController extends EventTarget {
     const stop = this.#stopRequested;
     if (stop) this.#shutdown();
     this.#pollState();
+    if (!stop) await this.#pullObserved();
     if (stop) return 'stopped';
     if (result === 'aborted') return 'aborted';
     return result === 'idle' ? 'idle' : 'progress';
@@ -1024,7 +1448,7 @@ export class EditorController extends EventTarget {
 
   /** Resolves once no node is held at a breakpoint. */
   async #paused(): Promise<void> {
-    while (this.#breakpointResolve && !this.#stopRequested) await nextFrame();
+    while ((this.#held.length > 0 || this.#lineStop) && !this.#stopRequested) await nextFrame();
   }
 
   /** Stops every island: what is still running ends, streams included. */
@@ -1048,22 +1472,77 @@ export class EditorController extends EventTarget {
    * Stops a run or step, and whatever it left running: an endless stream
    * stops too. Between ticks, it stops what earlier ticks left running.
    */
-  stop(): void {
+  stop(): Promise<void> {
     this.#stopRequested = true;
     if (!this.#ticking && this.#session) {
       this.#shutdown();
       this.#pollState();
     }
-    if (this.#breakpointResolve) {
-      this.#breakpointResolve();
-      this.#breakpointResolve = null;
-      this.#pausedNode = null;
-      this.#breakpointState = null;
-    }
+    for (const { resume } of this.#held.splice(0)) resume();
+    this.#setStepping(false);
+    // No line stops it on its way out, or the worker would answer nothing, and be taken to
+    // be stuck: they are set again once it has stopped.
+    this.#lineStop = null;
+    this.#session?.lines?.release();
     if (this.#stopResolve) {
       this.#stopResolve();
       this.#stopResolve = null;
     }
+    // Settled once the worker has said what stopped, or has been ended.
+    const session = this.#session;
+    if (session) this.#stopping ??= this.#stoppedOrEnded(session);
+    return this.#stopping ?? Promise.resolve();
+  }
+
+  /**
+   * Sees a stop through. A worker that has not answered in a while is not reading what it
+   * is sent, as a node that spins never returns to it, so it is ended, and the graph
+   * loaded in another, on the inputs it was given.
+   */
+  async #stoppedOrEnded(session: RemoteSession): Promise<void> {
+    try {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const answered = await Promise.race([
+        session.graph.sync().then(
+          () => true,
+          () => true,
+        ),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), STOP_GRACE_MS);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (!answered && this.#session === session && this.#worker?.terminate) {
+        await this.#replaceWorker();
+      } else if (this.#session === session) {
+        this.#armLineBreakpoints();
+      }
+    } finally {
+      this.#stopping = null;
+    }
+  }
+
+  async #replaceWorker(): Promise<void> {
+    const running = [...this.#nodes.values()]
+      .filter((node) => node.phase === 'running')
+      .map((node) => `\`${node.id}\``);
+    this.#session = null;
+    this.#endWorker();
+    this.#traceEvents.push({
+      event: 'warning',
+      message: `${running.join(', ') || 'A node'} did not stop, so its worker was ended and the graph loaded again: what its nodes held is gone`,
+      timestamp: performance.now(),
+    });
+    this.#dispatch('trace-event');
+    try {
+      if (this.#graphJson) await this.#createSession(this.#graphJson);
+      this.#pollState();
+    } catch (error) {
+      this.#dirty = true;
+      const message = error instanceof Error ? error.message : String(error);
+      this.#pushError(`Cannot load the graph again: ${message}`);
+    }
+    this.#dispatch('state-changed');
   }
 
   // -- Breakpoints ------------------------------------------------------------
@@ -1076,6 +1555,7 @@ export class EditorController extends EventTarget {
     }
     const visual = this.#nodes.get(nodeId);
     if (visual) visual.breakpoint = this.#breakpoints.has(nodeId);
+    this.#sendHolds();
     this.#dispatch('state-changed');
   }
 
@@ -1185,34 +1665,60 @@ export class EditorController extends EventTarget {
     void this.#reloadAfterEdit();
   }
 
-  resumeBreakpoint(): void {
-    if (this.#breakpointResolve) {
-      this.#breakpointResolve();
-      this.#breakpointResolve = null;
-      this.#pausedNode = null;
-      this.#breakpointState = null;
-      this.#mode = 'running';
-      this.#dispatch('state-changed');
-    }
-  }
-
   // -- Inspection / Injection -------------------------------------------------
 
-  readOutput(node: string, port: string): unknown {
+  async readOutput(node: string, port: string): Promise<unknown> {
     if (!this.#session) throw new Error('no session loaded');
     return this.#session.graph.readOutput(node, port);
   }
 
-  readOutputWave(node: string, port: string): string | undefined {
+  async readOutputWave(node: string, port: string): Promise<string | undefined> {
     if (!this.#session) throw new Error('no session loaded');
     return this.#session.graph.readOutputWave(node, port);
   }
 
+  /** Per node, how many times its `run` returned (or a snapshot was restored). */
+  #nodeVersion = new Map<string, number>();
+
+  /** Per node and port, WAVE text fetched for what the port latches. */
+  #waves = new Map<string, { version: number; text?: string }>();
+
+  /**
+   * An output's latest value as WAVE text, for drawing: what was fetched
+   * for its latest version, or `undefined` while that is being fetched, with
+   * a `state-changed` when it is there. An error's message stands in for the
+   * text.
+   */
+  outputWave(node: string, port: string): string | undefined {
+    const session = this.#session;
+    if (!session) return undefined;
+    const version = this.#nodeVersion.get(node) ?? 0;
+    if (version === 0) return '-';
+    const key = `${node}\0${port}`;
+    const known = this.#waves.get(key);
+    if (known?.version === version) return known.text;
+    const entry: { version: number; text?: string } = { version };
+    this.#waves.set(key, entry);
+    session.graph.readOutputWave(node, port).then(
+      (text: string | undefined) => {
+        if (this.#session !== session) return;
+        entry.text = text ?? '-';
+        this.#dispatch('state-changed');
+      },
+      (error: unknown) => {
+        if (this.#session !== session) return;
+        entry.text = error instanceof Error ? error.message : String(error);
+        this.#dispatch('state-changed');
+      },
+    );
+    return known?.text;
+  }
+
   #injectedValues = new Map<string, Map<string, string>>();
 
-  injectValue(node: string, port: string, wave: string): void {
+  async injectValue(node: string, port: string, wave: string): Promise<void> {
     if (!this.#session) throw new Error('no session loaded');
-    this.#session.graph.injectWave(node, port, wave);
+    await this.#session.graph.injectWave(node, port, wave);
     if (!this.#injectedValues.has(node)) this.#injectedValues.set(node, new Map());
     this.#injectedValues.get(node)!.set(port, wave);
     const graphNode = this.#graphJson?.nodes.find((n) => n.id === node);
@@ -1223,9 +1729,9 @@ export class EditorController extends EventTarget {
     this.#dispatch('state-changed');
   }
 
-  clearInput(node: string, port: string): void {
+  async clearInput(node: string, port: string): Promise<void> {
     if (!this.#session) throw new Error('no session loaded');
-    this.#session.graph.clearInput(node, port);
+    await this.#session.graph.clearInput(node, port);
     this.#injectedValues.get(node)?.delete(port);
     const graphNode = this.#graphJson?.nodes.find((n) => n.id === node);
     if (graphNode?.attrs) {
@@ -1303,11 +1809,11 @@ export class EditorController extends EventTarget {
    * (a value too large to convert, say) is reported in the trace, naming
    * the value, and nothing is saved.
    */
-  saveSnapshot(name?: string): void {
+  async saveSnapshot(name?: string): Promise<void> {
     if (!this.#session) throw new Error('no session loaded');
     let data: string;
     try {
-      data = this.#session.graph.snapshot();
+      data = await this.#session.graph.snapshot();
     } catch (err) {
       this.#pushError(`Snapshot failed: ${err instanceof Error ? err.message : String(err)}`);
       return;
@@ -1317,12 +1823,15 @@ export class EditorController extends EventTarget {
     this.#dispatch('state-changed');
   }
 
-  restoreNamedSnapshot(name: string): void {
+  async restoreNamedSnapshot(name: string): Promise<void> {
     const snap = this.#savedSnapshots.find((s) => s.name === name);
     if (!snap) throw new Error(`no snapshot named "${name}"`);
     if (!this.#session) throw new Error('no session loaded');
-    this.#session.graph.restore(snap.data);
+    await this.#session.graph.restore(snap.data);
+    this.#bumpAllVersions();
+    this.#waves.clear();
     this.#pollState();
+    await this.#pullObserved();
   }
 
   deleteSnapshot(name: string): void {
@@ -1334,7 +1843,10 @@ export class EditorController extends EventTarget {
 
   select(nodeId: string | null): void {
     this.#selectedNode = nodeId;
-    if (nodeId !== null) this.#selectedEdge = null;
+    if (nodeId !== null) {
+      this.#selectedEdge = null;
+      this.#pullSoon();
+    }
     this.#dispatch('state-changed');
   }
 
@@ -1521,15 +2033,18 @@ export class EditorController extends EventTarget {
     URL.revokeObjectURL(url);
   }
 
-  snapshot(): string {
+  async snapshot(): Promise<string> {
     if (!this.#session) throw new Error('no session loaded');
     return this.#session.graph.snapshot();
   }
 
-  restore(snapshot: string): void {
+  async restore(snapshot: string): Promise<void> {
     if (!this.#session) throw new Error('no session loaded');
-    this.#session.graph.restore(snapshot);
+    await this.#session.graph.restore(snapshot);
+    this.#bumpAllVersions();
+    this.#waves.clear();
     this.#pollState();
+    await this.#pullObserved();
   }
 
   // -- Auto-layout ------------------------------------------------------------
@@ -1584,22 +2099,49 @@ export class EditorController extends EventTarget {
     const mocks = { ...attrMocks, ...callerMocks };
 
     // Set once loaded: until then, and once replaced, its hooks are stale.
-    let session: Session | null = null;
-    const sessionOptions: SessionOptions = {
+    let session: RemoteSession | null = null;
+    this.#worker ??= this.#originalOptions.worker();
+    const isolated =
+      (globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated !== false;
+    if (this.#originalOptions.lines && !isolated) this.#warnOfNoLines();
+    session = await RemoteSession.load(this.#worker, {
+      ...(this.#originalOptions.lines && isolated
+        ? {
+            lines: {
+              ...(typeof this.#originalOptions.lines === 'object'
+                ? this.#originalOptions.lines
+                : {}),
+              onStop: (stop: LineStop): void => {
+                if (this.#session !== session) return;
+                // On its way out: nothing is to look at it.
+                if (this.#stopRequested) {
+                  session?.lines?.resume();
+                  return;
+                }
+                this.#stopOnLine(stop);
+              },
+            },
+          }
+        : {}),
       graph: graph,
       components: this.#originalOptions.components,
       wasm: this.#originalOptions.wasm,
-      capabilities: this.#originalOptions.capabilities,
       mocks: Object.keys(mocks).length > 0 ? mocks : undefined,
+      holds: this.#holds(),
 
-      beforeRun: (node, inputs): void | Promise<void> => {
-        if (this.#breakpoints.has(node)) {
-          this.#pausedNode = node;
-          this.#breakpointState = { node, inputs: inputs as Record<string, unknown> };
-          this.#mode = 'paused';
-          this.#dispatch('state-changed');
-          return new Promise<void>((resolve) => {
-            this.#breakpointResolve = resolve;
+      beforeRun: (node, inputs, held): void | Promise<void> => {
+        const breakpoint = this.#breakpoints.has(node);
+        // Held, it waits for this. One no longer wanted held just goes on.
+        if (held && (breakpoint || this.#stepping)) {
+          if (this.#stopRequested) return;
+          return new Promise<void>((resume) => {
+            this.#held.push({
+              node,
+              inputs: inputs as Record<string, unknown>,
+              resume,
+              breakpoint,
+            });
+            this.#showStop();
           });
         }
         // Shown running until the tick ends, however long its run takes
@@ -1615,25 +2157,34 @@ export class EditorController extends EventTarget {
         }
       },
 
-      afterRun: (): void => {},
+      afterRun: (node): void => {
+        if (this.#session !== session) return;
+        this.#nodeVersion.set(node, (this.#nodeVersion.get(node) ?? 0) + 1);
+        this.#stepReturned(node);
+      },
 
       onStreamItem: ({ node, port, items }): void => {
-        if (this.#session !== session || !this.isObserved(node, port)) return;
-        const resource = this.#resourceOf(node, port);
-        if (resource === undefined) this.#recordItems(node, port, items);
-        else for (const item of Array.from(items)) this.#recordHandle(node, port, item, resource);
+        if (this.#session === session) this.#recordItems(node, port, items);
       },
 
       onFutureValue: ({ node, port, value }): void => {
-        if (this.#session !== session || !this.isObserved(node, port)) return;
-        const resource = this.#resourceOf(node, port);
-        if (resource === undefined) this.#record(node, port, value);
-        else this.#recordHandle(node, port, value, resource);
+        if (this.#session === session) this.#record(node, port, value);
       },
-    };
 
-    session = await Session.load(sessionOptions);
+      onHandle: ({ node, port, shown, count }): void => {
+        if (this.#session === session) this.#recordHandle(node, port, shown, count);
+      },
+
+      onState: (): void => {
+        if (this.#session !== session) return;
+        this.#pollState();
+        void this.#pullObserved();
+        this.#dispatch('state-changed');
+      },
+    });
     this.#session = session;
+    this.#nodeVersion.clear();
+    this.#waves.clear();
     // Each once, though every edit loads the graph again.
     for (const message of session.warnings) {
       if (this.#warned.has(message)) continue;
@@ -1641,36 +2192,32 @@ export class EditorController extends EventTarget {
       this.#traceEvents.push({ event: 'warning', message, timestamp: performance.now() });
       this.#dispatch('trace-event');
     }
-    this.#islands = session.graph.islands() as string[][];
+    this.#islands = session.graph.islands();
     this.#dirty = false;
     this.#buildVisuals();
-    this.#restoreInjections(graph);
+    this.#observedSent = '';
+    this.#sendObserved();
+    this.#armLineBreakpoints();
+    await this.#restoreInjections(graph);
     this.#collectCapabilities();
   }
 
   #collectCapabilities(): void {
     this.#capabilityInfo.clear();
     if (!this.#session) return;
-    const capabilitiesFn = this.#originalOptions?.capabilities;
     for (const [nodeId, contract] of this.#session.contracts) {
       if (!contract.capabilities || contract.capabilities.length === 0) continue;
-      const infos: CapabilityInfo[] = contract.capabilities.map((cap) => {
-        // A capability is satisfied when the capabilities callback exists
-        // and doesn't throw for this node. We can't cheaply test the return
-        // value without instantiating, so mark satisfied when a callback is
-        // provided — the session load would have thrown if it returned undefined.
-        const satisfied = capabilitiesFn !== undefined;
-        return {
-          interface: cap.name,
-          implements: cap.implements,
-          satisfied,
-        };
-      });
+      // Loaded, so each was provided: instantiating throws for one that is not.
+      const infos: CapabilityInfo[] = contract.capabilities.map((cap) => ({
+        interface: cap.name,
+        implements: cap.implements,
+        satisfied: true,
+      }));
       this.#capabilityInfo.set(nodeId, infos);
     }
   }
 
-  #restoreInjections(graph: GraphJson): void {
+  async #restoreInjections(graph: GraphJson): Promise<void> {
     if (!this.#session) return;
     for (const node of graph.nodes) {
       if (!node.attrs) continue;
@@ -1678,7 +2225,7 @@ export class EditorController extends EventTarget {
         if (!key.startsWith('inject.')) continue;
         const port = key.slice('inject.'.length);
         try {
-          this.#session.graph.injectWave(node.id, port, value);
+          await this.#session.graph.injectWave(node.id, port, value);
           if (!this.#injectedValues.has(node.id)) this.#injectedValues.set(node.id, new Map());
           this.#injectedValues.get(node.id)!.set(port, value);
         } catch {
@@ -1745,7 +2292,8 @@ export class EditorController extends EventTarget {
       this.#dispatch('trace-event');
     }
 
-    const faults = this.#session.graph.takeFaults() as FaultReport[];
+    // A tick reports its own, and has the scheduler until it ends.
+    const faults = this.#ticking ? [] : (this.#session.graph.takeFaults() as FaultReport[]);
     for (const fault of faults) {
       for (const member of fault.members) {
         const node = this.#nodes.get(member);
@@ -1760,7 +2308,8 @@ export class EditorController extends EventTarget {
     for (const [id, visual] of this.#nodes) {
       try {
         const state = this.#session.graph.nodeState(id) as NodeState;
-        visual.phase = state.phase;
+        // Held before its run, it has not started, whatever the scheduler has sent it.
+        visual.phase = this.#held.some((held) => held.node === id) ? 'pending' : state.phase;
         visual.fault = state.fault;
         visual.culprit = state.culprit;
       } catch {}
@@ -1774,23 +2323,58 @@ export class EditorController extends EventTarget {
       }
     }
 
-    // Record what the observed Value outputs carry, once a tick: the
-    // latched value itself, never converted (to WAVE text, say).
+    this.#dispatch('state-changed');
+  }
+
+  /** Marks every node's outputs as potentially changed (after a restore). */
+  #bumpAllVersions(): void {
+    for (const id of this.#nodes.keys()) {
+      this.#nodeVersion.set(id, (this.#nodeVersion.get(id) ?? 0) + 1);
+    }
+  }
+
+  /**
+   * Records what the observed Value and handle outputs carry, if their node
+   * ran since they were last read.
+   */
+  async #pullObserved(): Promise<void> {
+    const pull = this.#pull();
+    this.#pulls.add(pull);
+    void pull.finally(() => this.#pulls.delete(pull));
+    // One under way claimed what it reads: done means that is in too.
+    await Promise.all(this.#pulls);
+  }
+
+  /** The reads of outputs under way. */
+  #pulls = new Set<Promise<void>>();
+
+  async #pull(): Promise<void> {
+    const session = this.#session;
+    if (!session) return;
     for (const [id, visual] of this.#nodes) {
+      const version = this.#nodeVersion.get(id) ?? 0;
+      if (version === 0) continue;
       for (const port of visual.outputs) {
         if ((port.kind !== 'value' && port.kind !== 'handle') || !this.isObserved(id, port.name))
           continue;
-        if (this.#observed.get(id)?.get(port.name)?.tick === this.#tickCount) continue;
+        const seen = this.#observed.get(id)?.get(port.name);
+        if (seen?.version === version) continue;
+        // Claimed before the wait, so an overlapping pull reads it no more.
+        const claimed = this.#observation(id, port.name);
+        claimed.version = version;
         try {
-          const value = this.#session.graph.readOutput(id, port.name);
-          if (value === undefined) continue;
-          this.#record(id, port.name, value);
-          this.#observation(id, port.name).tick = this.#tickCount;
+          const value = await session.graph.readOutput(id, port.name);
+          if (this.#session !== session || value === undefined) continue;
+          if (port.kind === 'handle') this.#recordHandle(id, port.name, value, 1);
+          else this.#record(id, port.name, value);
         } catch {}
       }
     }
+  }
 
-    this.#dispatch('state-changed');
+  /** Pulls what became observed outside of a tick slice. */
+  #pullSoon(): void {
+    void this.#pullObserved().then(() => this.#dispatch('state-changed'));
   }
 
   #dispatchQueued = false;
@@ -1801,6 +2385,8 @@ export class EditorController extends EventTarget {
       this.#dispatchQueued = true;
       queueMicrotask(() => {
         this.#dispatchQueued = false;
+        // Whatever changed may have changed what is looked at.
+        this.#sendObserved();
         this.dispatchEvent(new CustomEvent(type));
       });
     } else if (type === 'output-changed') {
@@ -1842,6 +2428,7 @@ export class EditorController extends EventTarget {
   }
 
   async #reload(): Promise<void> {
+    await this.#stopping;
     if (!this.#originalOptions || !this.#graphJson) return;
     const oldSession = this.#session;
     this.#session = null;

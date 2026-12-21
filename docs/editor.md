@@ -19,6 +19,7 @@ stream through grayscale and invert filters.](assets/editor-demo.gif)
 | `<witgraph-catalog>`   | The components available to add. Drag one onto the canvas.                                                                              |
 | `<witgraph-inspector>` | Details for whatever is selected: a node, a connection, or the graph.                                                                   |
 | `<witgraph-controls>`  | The toolbar: run, step, stop, reset, tick rate, breakpoints, undo and redo, layout, snapshots, import and export.                       |
+| `<witgraph-source>`    | The selected node's source files, line breakpoints, call stack and variables when debugging source lines.                               |
 | `<witgraph-timeline>`  | A trace of what ran, when, and what faulted.                                                                                            |
 
 Put them anywhere on your page. They all share one `EditorController`.
@@ -39,10 +40,18 @@ Put them anywhere on your page. They all share one `EditorController`.
 
 ## Running and debugging
 
-- **Run** ticks until the graph settles, so a graph with a feedback loop or
-  an endless stream runs until you stop it. **Step** runs a single tick.
-  **Stop** halts a run and everything it left running, endless streams
-  included, and **Reset** reloads the graph from scratch.
+- **Run** (F5) ticks until the graph settles or reaches a breakpoint, so a graph with a
+  feedback loop or an endless stream runs until you stop it. On a graph that has finished,
+  it runs it again.
+- **Step** (F10) runs one node and pauses before the next, which is selected, with its
+  inputs in the inspector. It works from a stopped graph, a pause or a breakpoint, and past
+  the last node it starts over. A node that is left running, reading an endless stream say,
+  goes on beside what you step through.
+- **Pause** (F6) holds each node from the next on: what is already running, streams
+  included, goes on. **Continue** (F5) goes on to the next breakpoint.
+- **Stop** (Shift+F5) halts a run and everything it left running, endless streams included.
+  **Restart** (Ctrl+Shift+F5) stops and runs the graph again from the top, keeping its
+  inputs, and **Reset** reloads it from scratch, emptied.
 - **Editing waits for the run.** While a graph runs, or is paused in a run,
   what loads it again is refused: adding, removing, connecting, renaming,
   pasting, undoing and redoing, mock mode, importing and **Reset**. The
@@ -58,8 +67,45 @@ Put them anywhere on your page. They all share one `EditorController`.
   on into the next tick, so the rest of the graph keeps advancing beside it.
 - Each node shows its state: pending, running, idle, faulted or cancelled. A
   fault shows its cause and, when it is known, which node caused it.
-- **Breakpoints.** Toggle one on a node (toolbar _BP_ button or right-click).
-  The run pauses before that node, and _Resume_ continues.
+- **Graph and Code.** Debugging works at two levels, kept apart in the toolbar:
+
+  | Level                                   | Step                                                | Breakpoint                    | Badge              |
+  | --------------------------------------- | --------------------------------------------------- | ----------------------------- | ------------------ |
+  | **Graph**: whole nodes                  | **Next node**                                       | **Break on node** (F9)        | _Paused at a node_ |
+  | **Code**: lines of a guest, if debugged | **Over** (F10), **Into** (F11), **Out** (Shift+F11) | A click in the panel's gutter | _Paused on a line_ |
+
+  A click in the gutter sets a breakpoint, as in any debugger: every node running the line
+  stops there. A click on it takes it away. Its right-click menu narrows it to the node on show,
+  so that another node of its component runs past, or widens it to every node again. A
+  breakpoint for every node is a dot, one for the node on show a ringed dot, and one for another
+  node a faint ring, which this node runs past. Setting `controller.breakpointClickScope = 'node'`
+  flips the click default to only the node on show, with the menu offering every node. Where a
+  guest stops is said with its file, in the panel and in the status.
+
+  They go together. **Next node** from a line finishes that node and pauses before the next, and
+  **Into** from a node about to run stops at its first line. F10 does what is next at the level it
+  is stopped at. **Pause** stops at whichever comes first, and **Continue** at the next of either.
+- **Stopping in a stream.** A node's `run` starts its stream's work and often ends long
+  before it does, and it runs again only when its inputs change once the stream has ended.
+  So _Break on node_ stops a stream node once per stream, however many items pass. To stop
+  for each item, click the gutter on a line of the loop that handles them.
+- **Source lines.** Off unless you ask for it, as it **slows guests down significantly**. Load with
+  `lines: true`, or `lines: { include, exclude, anchor, known }` to say what counts as the guest's
+  own, and a guest built with debug info can be stopped on a line of its own code, even a node
+  that is spinning. The source panel shows the files of the selected node's guest, and none with
+  no node selected. A stop selects its node, and the panel follows it from file to file, and lists
+  the call stack, where choosing a caller shows the line it is waiting on, in whichever file, and
+  the variables in scope, marking what changed since the last stop in that function. Selecting
+  another node while stopped shows its files, unmarked, until you select the stopped one again. A
+  caller's variables are out of reach. All of the graph stops with it, so previews wait until it
+  goes on. It takes a page that is cross-origin isolated
+  ([why](javascript.md#stopping-on-a-source-line)): elsewhere the graph runs as usual, and the
+  timeline says so. Without debug info in a graph, the panel and the Code buttons stay hidden.
+  In the demo, add `?debug` to the address to turn it on: the page then loads the guests as
+  `setup` built them with debug info.
+  Its _Source lines: Rust, C and Zig_ graph (`?graph=c-lines&debug`) has a node written in each,
+  the Rust one feeding the C one, which feeds the Zig one, each one's variables read as its
+  language writes them.
 - **Values.** Select a node to see the current value of each output port.
 - **Previews.** A node can show one of its outputs inside it, as it changes:
   see [Previews](#previews).
@@ -92,14 +138,11 @@ node previews the first one it names.
   object's own methods, and must expect it to be disposed once the next one
   replaces it. The inspector shows a handle by the object's `toString`, or by
   its resource, and offers no inject box for a handle input.
-- **Streams and futures of handles.** An item is its reader's, and may be
-  disposed before anything is drawn, so a viewer takes what it wants as the item
-  passes, with `keep` (below). The editor shows it what it kept as `latest`, and
-  disposes that when the next replaces it, so a viewer still using it later
-  needs another reference of its own. A viewer with no `keep` is shown the
-  item's description. There's no history, since each kept item would hold on to
-  what it refers to. Read back only what you draw: on a GPU, reading every
-  frame can halve the frame rate.
+- **Streams and futures of handles.** A handle stays in the worker, so a viewer is
+  shown what a [`HandleView`](javascript.md#in-a-worker) of the same name read of it, or
+  else its description. There's no history, since each would hold on to what it read.
+  Only what is previewed or selected is read: on a GPU, reading every frame can halve the
+  frame rate.
 - **Viewers.** `image` draws RGBA frames and PNG, JPEG, GIF or WebP bytes;
   `series` plots recent numbers; `text` shows any value, a stream's recent
   items, or a pending future. Add your own with `registerViewer`; it is
@@ -121,14 +164,21 @@ registerViewer({
 });
 ```
 
-A viewer for a stream or future of handles also says what to keep of each item:
+A viewer of handles has a second half in the worker, which reads what it draws:
 
 ```ts
+// worker.ts
+const tensorView = {
+  keep: (handle) => (handle as Tensor).clone(),
+  read: async (tensor) => ({ shape: tensor.shape(), bytes: await tensor.read(0n, size(tensor)) }),
+};
+serveSession(self, { capabilities, views: { tensor: tensorView } });
+
+// the page
 registerViewer({
   id: 'tensor',
-  keep: (item) => (item as Tensor).clone(),
   mount(host) {
-    /* `latest` is what `keep` returned, disposed when the next replaces it. */
+    /* `latest` is what `read` returned. */
   },
 });
 ```
@@ -158,13 +208,17 @@ for (const name of ['canvas', 'catalog', 'inspector', 'controls', 'timeline']) {
   document.querySelector(`witgraph-${name}`).controller = controller;
 }
 
-await controller.load({ graph, components, wasm, capabilities });
+const worker = () => new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
+await controller.load({ graph, components, wasm, worker });
 await controller.autoLayout();
 ```
 
-`load` takes the same things as `Session.load` in [the loader](javascript.md):
-the graph as JSON, the component bytes, the scheduler's `wasm`, and a
-`capabilities` callback for anything the nodes import. The controller emits
+The graph runs in a worker `worker` makes, so a node that spins leaves the editor working.
+**Stop** gives a worker two seconds to answer. One that doesn't is ended, and the graph loaded
+in a new one on the inputs it was given, so its nodes' outputs and state are gone, and the
+timeline says so. The worker calls `serveSession` from [the loader](javascript.md#in-a-worker),
+with a `capabilities` callback for anything the nodes import. `load` takes the graph as
+JSON, the component bytes and the scheduler's `wasm`. The controller emits
 `state-changed`, `trace-event`, `fault` and `output-changed` events, so you can
 show your own status or react to edits. `output-changed` fires at most once a
 frame while streams carry items.

@@ -236,3 +236,20 @@ pub const TENSOR_FUTURE_SOURCE: Guest = guest!("TENSOR_FUTURE_SOURCE_WASM", "ten
 /// Imports `test:data/tensor`. `tensor: future<tensor>`, `ignore`: `option<bool>`
 /// → `first: u32`, its first byte, or 1000 when told to drop the future unread.
 pub const TENSOR_FUTURE_SINK: Guest = guest!("TENSOR_FUTURE_SINK_WASM", "tensor-future-sink");
+
+/// A guest built with debug info and no optimizing, for stepping through its source.
+pub const LINE_WALK: Guest = guest!("LINE_WALK_WASM", "line-walk");
+
+/// `line-walk` written in C: `in`, `kinds` and `scale`, each `option<u32>`, → `out: u32`, built with
+/// debug info and no optimizing for its own code, `src/walk.c` and `src/scale.c`, and none for its bindings.
+pub const C_WALK: Guest = guest!("C_WALK_WASM", "c-walk");
+
+/// `line-walk` written in Zig, as `c-walk` is in C: built with debug info and no optimizing for
+/// its own code, `src/walk.zig` and `src/scale.zig`, and none for its C bindings.
+pub const ZIG_WALK: Guest = guest!("ZIG_WALK_WASM", "zig-walk");
+
+/// A streaming guest built with debug info, doubling items in a spawned task.
+pub const LINE_STREAM: Guest = guest!("LINE_STREAM_WASM", "line-stream");
+
+/// A stream sink guest built with debug info, counting items in `run`.
+pub const LINE_STREAM_SINK: Guest = guest!("LINE_STREAM_SINK_WASM", "line-stream-sink");

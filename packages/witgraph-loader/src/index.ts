@@ -13,9 +13,19 @@ import { transpile } from '@bytecodealliance/jco/component';
 
 import initModule, {
   describeComponent as describeRaw,
+  instrumentModule,
   jsName as jsNameRaw,
+  type ModuleVariables,
+  moduleVariables,
   WebGraph,
 } from '../pkg/witgraph_web.js';
+import {
+  type LineModule,
+  ownLines,
+  type SessionLines,
+  type SourceProbe,
+  type SourceVariable,
+} from './lines.ts';
 
 /** A port of a component, as the editor catalog describes one. */
 export interface Port {
@@ -159,6 +169,12 @@ export interface SessionOptions {
    * to the console.
    */
   onFutureValue?: (item: FutureItem) => void;
+  /**
+   * Puts a probe on each source line of the guests with debug info, and calls this at those
+   * whose flags are set. A debugger is {@link RemoteSession.lines}: it blocks in a probe, which
+   * only a worker can.
+   */
+  lines?: SessionLines;
 }
 
 /**
@@ -214,17 +230,40 @@ class FatalError extends Error {
   }
 }
 
+/** A core module rewritten with line probes, kept on its {@link Transpiled}. */
+interface ProbedModule {
+  module: WebAssembly.Module;
+  probes: SourceProbe[];
+  calls: Uint32Array;
+  sha256: string;
+  variables?: ModuleVariables;
+}
+
+/** What `instrumentModule` makes of a core module. */
+interface InstrumentedModule {
+  bytes: Uint8Array;
+  sha256: string;
+  probes: SourceProbe[];
+  calls: Uint32Array;
+  spill: { base: number; globals: number };
+}
+
 /** A transpiled component: instantiate it as often as it is a node. */
 interface Transpiled {
   instantiate: (
     getCoreModule: (path: string) => Promise<WebAssembly.Module>,
     imports: Record<string, object>,
-    instantiateCore?: undefined,
+    instantiateCore?: (
+      module: WebAssembly.Module,
+      imports: WebAssembly.Imports,
+    ) => Promise<WebAssembly.Instance>,
     options?: { onTrap?: (error: unknown) => void },
   ) => Promise<Record<string, any>>;
   modules: Map<string, Promise<WebAssembly.Module>>;
   /** Its imports, as jco names them. */
   imports: string[];
+  /** The core modules with probes in them. */
+  probed: ProbedModule[];
 }
 
 /** Disposes a handle port's object, if it can be. */
@@ -317,6 +356,8 @@ export class Session {
   readonly warnings: readonly string[];
   #options: SessionOptions;
   #components: Map<string, NodeComponent>;
+  /** Per node, the `(module, instance)` slot of each probed core module it runs. */
+  #nodeProbes: Map<string, Map<WebAssembly.Module, { module: number; instance: number }>>;
   #instances = new Map<string, Record<string, any>>();
   /**
    * Per node, how many of its generations were abandoned: a rebuild or run
@@ -345,12 +386,14 @@ export class Session {
     options: SessionOptions,
     components: Map<string, NodeComponent>,
     islands: string[][],
+    nodeProbes: Map<string, Map<WebAssembly.Module, { module: number; instance: number }>>,
   ) {
     this.graph = watchTraps(graph, this.#trapped);
     Session.#live.add(this);
     Session.#watchUncaught();
     this.#options = options;
     this.#components = components;
+    this.#nodeProbes = nodeProbes;
     this.#island = new Map();
     for (const [index, members] of islands.entries()) {
       for (const node of members) this.#island.set(node, index);
@@ -395,7 +438,11 @@ export class Session {
         let entry = entries.get(sha256);
         if (entry === undefined) {
           const { id } = options.components[index];
-          entry = transpileCached(sha256, bytes ? { id, bytes } : options.components[index]);
+          entry = transpileCached(
+            sha256,
+            bytes ? { id, bytes } : options.components[index],
+            options.lines,
+          );
           entries.set(sha256, entry);
         }
         return entry;
@@ -409,7 +456,44 @@ export class Session {
           imports: entry.imports.map((name, j) => [name, capabilities[j]]),
         });
       }
-      session = new Session(web, options, components, islands);
+      const nodeProbes = new Map<
+        string,
+        Map<WebAssembly.Module, { module: number; instance: number }>
+      >();
+      if (options.lines) {
+        const lineModules: LineModule[] = [];
+        const moduleIndex = new Map<ProbedModule, number>();
+        const mocks = options.mocks;
+        const isMocked = (node: string) =>
+          mocks !== undefined && Object.hasOwn(mocks, node) && typeof mocks[node] === 'function';
+        for (const node of nodes) {
+          if (isMocked(node)) continue;
+          const { transpiled: nodeTranspiled } = components.get(node)!;
+          if (nodeTranspiled.probed.length === 0) continue;
+          const slots = new Map<WebAssembly.Module, { module: number; instance: number }>();
+          for (const entry of nodeTranspiled.probed) {
+            let index = moduleIndex.get(entry);
+            if (index === undefined) {
+              index = lineModules.length;
+              moduleIndex.set(entry, index);
+              const { probes, calls, variables } = entry;
+              lineModules.push({
+                probes,
+                calls,
+                nodes: [],
+                variablesAt: (offset, flags, memory) =>
+                  (variables?.at(offset, flags, memory) ?? []) as SourceVariable[],
+              });
+            }
+            const instance = lineModules[index].nodes.length;
+            lineModules[index].nodes.push(node);
+            slots.set(entry.module, { module: index, instance });
+          }
+          nodeProbes.set(node, slots);
+        }
+        options.lines.modules?.(lineModules);
+      }
+      session = new Session(web, options, components, islands, nodeProbes);
       await Promise.all(nodes.map((node) => live().#instantiate(node)));
       return session;
     } catch (error) {
@@ -605,22 +689,27 @@ export class Session {
     const getCoreModule = (path: string) => transpiled.modules.get(path)!;
     let instance: Record<string, any> | undefined;
     try {
-      instance = await transpiled.instantiate(getCoreModule, provided, undefined, {
-        onTrap: (error: unknown) => {
-          // A `run` call the trap ends rejects first; if none is in flight,
-          // a spawned background task trapped after `run` returned.
-          setTimeout(() => {
-            if (
-              !this.#disposed &&
-              (this.#epoch.get(node) ?? 0) === epoch &&
-              this.#instances.get(node) === instance &&
-              !this.#inFlight.has(node)
-            ) {
-              this.#failIsland(node, error);
-            }
-          }, 0);
+      instance = await transpiled.instantiate(
+        getCoreModule,
+        provided,
+        this.#instantiateCore(node),
+        {
+          onTrap: (error: unknown) => {
+            // A `run` call the trap ends rejects first; if none is in flight,
+            // a spawned background task trapped after `run` returned.
+            setTimeout(() => {
+              if (
+                !this.#disposed &&
+                (this.#epoch.get(node) ?? 0) === epoch &&
+                this.#instances.get(node) === instance &&
+                !this.#inFlight.has(node)
+              ) {
+                this.#failIsland(node, error);
+              }
+            }, 0);
+          },
         },
-      });
+      );
     } finally {
       instantiating = false;
     }
@@ -629,6 +718,32 @@ export class Session {
     if (!this.#disposed && (this.#epoch.get(node) ?? 0) === epoch) {
       this.#instances.set(node, instance);
     }
+  }
+
+  /** What instantiates each core module of `node`, with the import its probes call, if any. */
+  #instantiateCore(
+    node: string,
+  ):
+    | ((module: WebAssembly.Module, imports: WebAssembly.Imports) => Promise<WebAssembly.Instance>)
+    | undefined {
+    const lines = this.#options.lines;
+    const slots = this.#nodeProbes.get(node);
+    if (!lines || !slots || slots.size === 0) return undefined;
+    return async (module, imports) => {
+      const slot = slots.get(module);
+      if (!slot) return WebAssembly.instantiate(module, imports);
+      const made = await WebAssembly.instantiate(module, {
+        ...imports,
+        'witgraph:debug': { probe: (id: number) => lines.probe(slot.module, slot.instance, id) },
+      });
+      const flags = made.exports['witgraph:debug/flags'] as WebAssembly.Memory;
+      const memory = Object.values(made.exports).find(
+        (exported): exported is WebAssembly.Memory =>
+          exported instanceof WebAssembly.Memory && exported !== flags,
+      );
+      lines.instance?.(slot.module, slot.instance, flags.buffer, memory);
+      return made;
+    };
   }
 
   /** One call of a node's `run`, with the hooks around it. */
@@ -882,39 +997,66 @@ const CACHED = 32;
  * `transpileComponent`, done once per distinct bytes (`sha256` being
  * theirs): an editor reloading its graph reuses the work.
  */
-function transpileCached(sha256: string, { id, bytes }: ComponentSource): Promise<Transpiled> {
-  let transpiled = transpileCache.get(sha256);
+function transpileCached(
+  sha256: string,
+  { id, bytes }: ComponentSource,
+  lines: SessionLines | undefined,
+): Promise<Transpiled> {
+  // Probes make other modules of the same bytes.
+  const key = lines ? `${sha256}:lines:${JSON.stringify(ownLines(lines))}` : sha256;
+  let transpiled = transpileCache.get(key);
   if (transpiled === undefined) {
-    transpiled = transpileComponent(id, bytes);
+    transpiled = transpileComponent(id, bytes, lines);
     // A failed transpile is not kept.
-    transpiled.catch(() => transpileCache.delete(sha256));
+    transpiled.catch(() => transpileCache.delete(key));
   } else {
-    transpileCache.delete(sha256);
+    transpileCache.delete(key);
   }
-  transpileCache.set(sha256, transpiled);
+  transpileCache.set(key, transpiled);
   while (transpileCache.size > CACHED) {
     transpileCache.delete(transpileCache.keys().next().value!);
   }
   return transpiled;
 }
 
-async function transpileComponent(id: string, bytes: Uint8Array): Promise<Transpiled> {
+async function transpileComponent(
+  id: string,
+  bytes: Uint8Array,
+  lines: SessionLines | undefined,
+): Promise<Transpiled> {
   const { files, imports } = await transpile(bytes, {
     name: 'node',
     instantiation: { tag: 'async' },
     noTypescript: true,
   });
   const modules = new Map<string, Promise<WebAssembly.Module>>();
+  const probed: ProbedModule[] = [];
   let source: Uint8Array | undefined;
   // jco makes each file's bytes itself, over an `ArrayBuffer`.
   for (const [name, contents] of files as [string, Uint8Array<ArrayBuffer>][]) {
-    if (name.endsWith('.wasm')) modules.set(name, WebAssembly.compile(contents));
-    else if (name.endsWith('.js')) source = contents;
+    if (name.endsWith('.wasm')) {
+      const rewritten =
+        lines && (instrumentModule(contents, ownLines(lines)) as InstrumentedModule | null);
+      const compiling = WebAssembly.compile(
+        rewritten ? (rewritten.bytes as Uint8Array<ArrayBuffer>) : contents,
+      );
+      modules.set(name, compiling);
+      if (rewritten) {
+        probed.push({
+          module: await compiling,
+          probes: rewritten.probes,
+          calls: rewritten.calls,
+          sha256: rewritten.sha256,
+          variables:
+            moduleVariables(contents, rewritten.spill.base, rewritten.spill.globals) ?? undefined,
+        });
+      }
+    } else if (name.endsWith('.js')) source = contents;
   }
   if (source === undefined) throw new Error(`\`${id}\` transpiled to no JavaScript`);
   const url = `data:text/javascript;base64,${base64(source)}`;
   const { instantiate } = await import(/* @vite-ignore */ url);
-  return { instantiate, modules, imports };
+  return { instantiate, modules, imports, probed };
 }
 
 function base64(bytes: Uint8Array): string {
@@ -925,4 +1067,28 @@ function base64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+export {
+  type BreakpointScope,
+  LineDebugger,
+  type LineModule,
+  type LineStop,
+  type OwnLinesOptions,
+  type SessionLines,
+  type SourceProbe,
+  type SourceVariable,
+  type StackFrame,
+} from './lines.ts';
+export {
+  describeHandle,
+  type Endpoint,
+  endWorker,
+  type HandleItem,
+  type HandleView,
+  RemoteGraph,
+  RemoteSession,
+  type RemoteSessionOptions,
+  type ServeOptions,
+  type SessionWorker,
+  serveSession,
+} from './remote.ts';
 export { WebGraph };

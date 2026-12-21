@@ -1,4 +1,6 @@
 import {
+  ArrowDownToLine,
+  ArrowUpFromLine,
   Camera,
   Circle,
   createElement,
@@ -7,9 +9,12 @@ import {
   History,
   LayoutGrid,
   Package,
+  Pause,
   Play,
   Redo2,
+  RedoDot,
   RotateCcw,
+  RotateCw,
   Square,
   StepForward,
   Undo2,
@@ -34,10 +39,12 @@ const MODE_BG: Record<EditorMode, string> = {
 };
 
 const EXTRA_CSS = `
+  button[hidden], .btn-group[hidden], .sep[hidden], .level[hidden] { display: none; }
+  .level { font-size: 0.6875rem; color: var(--wg-text-dim); margin: 0 2px 0 4px; }
   :host { display: block;
     --_btn-radius: var(--wg-btn-radius, 4px);
     --_group-radius: var(--wg-group-radius, 6px); }
-  .toolbar { display: flex; align-items: center; gap: 4px; padding: 6px 10px;
+  .toolbar { flex-wrap: wrap; display: flex; align-items: center; gap: 4px; padding: 6px 10px;
     background: var(--wg-surface); border-bottom: 1px solid var(--wg-bg); }
   .btn-group { display: inline-flex; gap: 2px; background: color-mix(in srgb, var(--wg-bg) 50%, transparent);
     padding: 2px; border-radius: var(--_group-radius); }
@@ -80,6 +87,11 @@ const TICK_RATES = [1, 2, 5, 10, 20, 30, 60, 0];
 
 const ICONS: Record<string, unknown[]> = {
   play: Play,
+  pause: Pause,
+  'rotate-cw': RotateCw,
+  'redo-dot': RedoDot,
+  'arrow-down-to-line': ArrowDownToLine,
+  'arrow-up-from-line': ArrowUpFromLine,
   'step-forward': StepForward,
   square: Square,
   'rotate-ccw': RotateCcw,
@@ -106,6 +118,13 @@ export class WitgraphControls extends HTMLElement {
   #onStateChanged = () => this.#render();
   #btnRun!: HTMLButtonElement;
   #btnStep!: HTMLButtonElement;
+  #btnPause!: HTMLButtonElement;
+  #btnStepOver!: HTMLButtonElement;
+  #btnStepIn!: HTMLButtonElement;
+  #levelCode!: HTMLSpanElement;
+  #sepCode!: HTMLDivElement;
+  #btnStepOut!: HTMLButtonElement;
+  #btnRestart!: HTMLButtonElement;
   #btnStop!: HTMLButtonElement;
   #btnReset!: HTMLButtonElement;
   #btnUndo!: HTMLButtonElement;
@@ -121,7 +140,32 @@ export class WitgraphControls extends HTMLElement {
   #showRate: ((rate: number) => void) | null = null;
   #durationSpan!: HTMLSpanElement;
 
+  /** The usual debugger keys, wherever the focus is. */
+  #onKeyDown = (event: KeyboardEvent) => {
+    const controller = this.#controller;
+    if (!controller) return;
+    const act = (action: () => unknown) => {
+      event.preventDefault();
+      void action();
+    };
+    const { key, shiftKey, ctrlKey, metaKey } = event;
+    if (key === 'F5' && shiftKey && (ctrlKey || metaKey)) act(() => controller.restart());
+    else if (key === 'F5' && shiftKey) act(() => controller.stop());
+    else if (key === 'F5' && !ctrlKey && !metaKey) act(() => controller.run());
+    else if (key === 'F6') act(() => controller.pause());
+    else if (key === 'F10') {
+      // What is next, at the level it is stopped at.
+      act(() => (controller.lineStop ? controller.stepOver() : controller.step()));
+    } else if (key === 'F11' && shiftKey) act(() => controller.stepOut());
+    else if (key === 'F11') act(() => controller.stepIn());
+    else if (key === 'F9' && controller.selectedNode) {
+      const node = controller.selectedNode;
+      act(() => controller.toggleBreakpoint(node));
+    }
+  };
+
   connectedCallback(): void {
+    document.addEventListener('keydown', this.#onKeyDown);
     if (this.shadowRoot) return;
     const shadow = this.attachShadow({ mode: 'open' });
     adoptStyles(shadow, EXTRA_CSS);
@@ -158,19 +202,86 @@ export class WitgraphControls extends HTMLElement {
       toolbar.appendChild(s);
     };
 
-    // Execution group
-    this.#btnRun = mkBtn('run btn-primary', 'Run (settle)', 'play', 'Run');
-    this.#btnStep = mkBtn('step', 'Step (single tick)', 'step-forward', 'Step');
-    this.#btnStop = mkBtn('stop btn-danger', 'Stop', 'square', 'Stop');
+    // Running: the same whatever it is stopped at.
+    this.#btnRun = mkBtn('run btn-primary', 'Run to the next breakpoint (F5)', 'play', 'Run');
+    this.#btnResume = mkBtn(
+      'resume',
+      'Continue to the next breakpoint, of a node or a line (F5)',
+      'fast-forward',
+      'Continue',
+    );
+    this.#btnPause = mkBtn(
+      'pause',
+      'Pause before the next node, or at the next line with debugging on (F6)',
+      'pause',
+      'Pause',
+    );
+    this.#btnStop = mkBtn('stop btn-danger', 'Stop (Shift+F5)', 'square', 'Stop');
+    this.#btnRestart = mkBtn(
+      'restart',
+      'Run again from the top (Ctrl+Shift+F5)',
+      'rotate-cw',
+      'Restart',
+    );
     this.#btnReset = mkBtn('reset', 'Reset', 'rotate-ccw', 'Reset');
-    group(this.#btnRun, this.#btnStep, this.#btnStop, this.#btnReset);
+    group(
+      this.#btnRun,
+      this.#btnResume,
+      this.#btnPause,
+      this.#btnStop,
+      this.#btnRestart,
+      this.#btnReset,
+    );
 
     sep();
 
-    // Debug group
-    this.#btnBreakpoint = mkBtn('breakpoint btn-warn', 'Toggle Breakpoint', 'circle', 'BP');
-    this.#btnResume = mkBtn('resume', 'Resume from breakpoint', 'fast-forward', 'Resume');
-    group(this.#btnBreakpoint, this.#btnResume);
+    // Debugging the graph: whole nodes.
+    const level = (text: string) => {
+      const label = document.createElement('span');
+      label.className = 'level';
+      label.textContent = text;
+      toolbar.appendChild(label);
+      return label;
+    };
+    level('Graph');
+    this.#btnStep = mkBtn(
+      'step',
+      'Finish this node and pause before the next (F10 unless stopped on a line)',
+      'step-forward',
+      'Next node',
+    );
+    this.#btnBreakpoint = mkBtn(
+      'breakpoint btn-warn',
+      'Pause before the selected node runs (F9)',
+      'circle',
+      'Break on node',
+    );
+    group(this.#btnStep, this.#btnBreakpoint);
+
+    // Debugging a guest's source: lines. Only with debugging on, and debug info to go by.
+    this.#sepCode = document.createElement('div');
+    this.#sepCode.className = 'sep';
+    toolbar.appendChild(this.#sepCode);
+    this.#levelCode = level('Code');
+    this.#btnStepOver = mkBtn(
+      'step-over',
+      'Go to the next line, over any call on this one (F10)',
+      'redo-dot',
+      'Over',
+    );
+    this.#btnStepIn = mkBtn(
+      'step-in',
+      'Go into the call on this line, or into the code of the node about to run (F11)',
+      'arrow-down-to-line',
+      'Into',
+    );
+    this.#btnStepOut = mkBtn(
+      'step-out',
+      'Run until this function returns (Shift+F11)',
+      'arrow-up-from-line',
+      'Out',
+    );
+    group(this.#btnStepOver, this.#btnStepIn, this.#btnStepOut);
 
     sep();
 
@@ -252,6 +363,11 @@ export class WitgraphControls extends HTMLElement {
 
     this.#btnRun.addEventListener('click', () => this.#controller?.run());
     this.#btnStep.addEventListener('click', () => this.#controller?.step());
+    this.#btnStepOver.addEventListener('click', () => this.#controller?.stepOver());
+    this.#btnStepIn.addEventListener('click', () => this.#controller?.stepIn());
+    this.#btnStepOut.addEventListener('click', () => this.#controller?.stepOut());
+    this.#btnPause.addEventListener('click', () => this.#controller?.pause());
+    this.#btnRestart.addEventListener('click', () => this.#controller?.restart());
     this.#btnStop.addEventListener('click', () => this.#controller?.stop());
     this.#btnReset.addEventListener('click', () => this.#controller?.reset());
     this.#btnUndo.addEventListener('click', () => this.#controller?.undo());
@@ -263,16 +379,12 @@ export class WitgraphControls extends HTMLElement {
     this.#btnResume.addEventListener('click', () => this.#controller?.resumeBreakpoint());
     this.#btnLayout.addEventListener('click', () => this.#controller?.autoLayout());
     this.#btnSnapSave.addEventListener('click', () => {
-      try {
-        this.#controller?.saveSnapshot();
-      } catch {}
+      void this.#controller?.saveSnapshot().catch(() => {});
     });
     this.#btnSnapRestore.addEventListener('click', () => {
       const snaps = this.#controller?.savedSnapshots ?? [];
       if (snaps.length > 0) {
-        try {
-          this.#controller?.restoreNamedSnapshot(snaps[snaps.length - 1].name);
-        } catch {}
+        void this.#controller?.restoreNamedSnapshot(snaps[snaps.length - 1].name).catch(() => {});
       }
     });
 
@@ -280,6 +392,7 @@ export class WitgraphControls extends HTMLElement {
   }
 
   disconnectedCallback(): void {
+    document.removeEventListener('keydown', this.#onKeyDown);
     this.#controller?.removeEventListener('state-changed', this.#onStateChanged);
   }
 
@@ -300,9 +413,25 @@ export class WitgraphControls extends HTMLElement {
     const mode = this.#controller?.mode ?? 'idle';
     const hasSelection = !!this.#controller?.selectedNode;
 
-    this.#btnRun.disabled = mode === 'running';
+    // Paused, Continue is what goes on, and Next node goes on by one node.
+    this.#btnRun.disabled = mode === 'running' || mode === 'paused';
     this.#btnStep.disabled = mode === 'running';
-    this.#btnStop.disabled = mode === 'idle' || mode === 'error';
+    // Only with code to step through: most graphs have no debug info.
+    const hasLines = (this.#controller?.lineFiles.length ?? 0) > 0;
+    const onLine = this.#controller?.lineStop != null;
+    this.#btnStepOver.parentElement?.toggleAttribute('hidden', !hasLines);
+    this.#levelCode.hidden = !hasLines;
+    this.#sepCode.hidden = !hasLines;
+    this.#btnStepOver.disabled = !onLine;
+    this.#btnStepIn.disabled = mode !== 'paused';
+    this.#btnStepOut.disabled = !onLine;
+    this.#btnPause.disabled = mode !== 'running';
+    this.#btnRestart.disabled = !this.#controller;
+    // A step can leave a stream going: stopping is for that too.
+    const anyRunning = [...(this.#controller?.nodes.values() ?? [])].some(
+      (node) => node.phase === 'running',
+    );
+    this.#btnStop.disabled = !anyRunning && (mode === 'idle' || mode === 'error');
     // What changes the graph waits while it runs.
     const editable = this.#controller?.editable ?? true;
     this.#btnReset.disabled = !editable;
@@ -316,18 +445,21 @@ export class WitgraphControls extends HTMLElement {
     this.#btnSnapRestore.disabled =
       !this.#controller || this.#controller.savedSnapshots.length === 0 || mode === 'running';
 
-    let badgeText = MODE_LABELS[mode];
+    // Between ticks too: a step can leave a stream going.
+    const shown: EditorMode = mode === 'idle' && anyRunning ? 'running' : mode;
+    let badgeText = MODE_LABELS[shown];
+    if (mode === 'paused') badgeText = onLine ? 'Paused on a line' : 'Paused at a node';
     if (mode === 'idle' && this.#controller?.lastRunDurationMs != null) {
       const ms = this.#controller.lastRunDurationMs;
       const ticks = this.#controller.lastRunTicks;
       const timeStr = ms < 1000 ? `${ms.toFixed(0)}ms` : `${(ms / 1000).toFixed(2)}s`;
-      badgeText = `Idle`;
+      badgeText = shown === 'running' ? 'Running' : 'Idle';
       this.#durationSpan.textContent = ` ${ticks} tick${ticks !== 1 ? 's' : ''} · ${timeStr}`;
     } else {
       this.#durationSpan.textContent = '';
     }
     this.#badge.childNodes[0].textContent = badgeText;
-    this.#badge.className = `badge ${MODE_BG[mode]}`;
+    this.#badge.className = `badge ${MODE_BG[shown]}`;
   }
 }
 

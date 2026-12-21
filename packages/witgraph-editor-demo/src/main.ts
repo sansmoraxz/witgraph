@@ -13,7 +13,6 @@
  * (setup.mjs is cross-platform — no bash required)
  */
 
-import { monotonicClock } from '@bytecodealliance/preview3-shim/clocks';
 import {
   EditorController,
   type GraphJson,
@@ -23,17 +22,12 @@ import {
   type WitgraphCatalog,
   type WitgraphControls,
   type WitgraphInspector,
+  type WitgraphSource,
   type WitgraphTimeline,
 } from 'witgraph-editor';
-import type { Capability, ComponentSource } from 'witgraph-loader';
-import { type Cnn, cpu } from './accel/cnn.ts';
-import { webgpu } from './accel/webgpu.ts';
-import { webnn } from './accel/webnn.ts';
-import { camera } from './data/camera.ts';
-import { type Backend, cpu as cpuTensors, tensors } from './data/tensors.ts';
+import type { ComponentSource } from 'witgraph-loader';
+import { serveCameraFrames } from './data/camera-page.ts';
 import { tensorViewer } from './data/viewer.ts';
-import { webgpu as webgpuTensors } from './data/webgpu.ts';
-import { webnn as webnnTensors } from './data/webnn.ts';
 
 registerAll();
 registerViewer(tensorViewer);
@@ -44,6 +38,7 @@ const canvas = document.querySelector('witgraph-canvas') as WitgraphCanvas;
 const controls = document.querySelector('witgraph-controls') as WitgraphControls;
 const inspector = document.querySelector('witgraph-inspector') as WitgraphInspector;
 const timeline = document.querySelector('witgraph-timeline') as WitgraphTimeline;
+const source = document.querySelector('witgraph-source') as WitgraphSource;
 const catalog = document.querySelector('witgraph-catalog') as WitgraphCatalog;
 const statusEl = document.getElementById('status')!;
 
@@ -51,6 +46,7 @@ canvas.controller = controller;
 controls.controller = controller;
 inspector.controller = controller;
 timeline.controller = controller;
+source.controller = controller;
 catalog.controller = controller;
 
 // -- Component references -----------------------------------------------------
@@ -127,6 +123,10 @@ const videoSinkRef = {
  * graph has them all, so the catalog offers them all whichever is loaded.
  */
 const GUESTS = [
+  'busy-loop',
+  'line-walk',
+  'c-walk',
+  'zig-walk',
   'relay',
   'stream-producer',
   'stream-consumer',
@@ -156,6 +156,21 @@ const allComponents = GUESTS.map((guest) => ({
   package: { namespace: 'test', name: guest, version: '0.1.0' },
   world: guest,
 }));
+
+const lineWalkRef = {
+  package: { namespace: 'test', name: 'line-walk', version: '0.1.0' },
+  world: 'line-walk',
+};
+
+const cWalkRef = {
+  package: { namespace: 'test', name: 'c-walk', version: '0.1.0' },
+  world: 'c-walk',
+};
+
+const zigWalkRef = {
+  package: { namespace: 'test', name: 'zig-walk', version: '0.1.0' },
+  world: 'zig-walk',
+};
 
 const portKinds: GraphJson = {
   metadata: {
@@ -443,19 +458,101 @@ function cameraGraph(where: string): GraphJson {
   };
 }
 
-/**
- * A graph the demo can load, the node to select, what runs
- * `test:accel/cnn` for it (the CPU unless it says otherwise), and where
- * `test:data/tensor` keeps its tensors (the CPU unless it says otherwise).
- */
+/** A graph the demo can load, and the node to select. What it runs on: `session-worker.ts`. */
 interface Demo {
   graph: GraphJson;
   select: string;
-  accelerator?: () => Promise<Cnn>;
-  tensors?: () => Promise<Backend>;
 }
 
+/** A node to make spin: it cannot freeze the page, as it is not on the page's thread. */
+const spin: GraphJson = {
+  metadata: { name: 'demo-spin', description: 'A node that misbehaves on request.' },
+  components: allComponents,
+  nodes: [
+    {
+      id: 'busy',
+      component: {
+        package: { namespace: 'test', name: 'busy-loop', version: '0.1.0' },
+        world: 'busy-loop',
+      },
+      label: 'Busy loop',
+    },
+  ],
+  connections: [],
+};
+
+/** Two nodes of a guest built with debug info: stop on a line of it, and step through. */
+const lines: GraphJson = {
+  metadata: { name: 'demo-lines', description: 'A guest with debug info, to step through.' },
+  components: allComponents,
+  nodes: [
+    {
+      id: 'first',
+      component: lineWalkRef,
+      label: 'First',
+      attrs: { 'inject.in': '5' },
+    },
+    // `scale` runs `scale.rs`, the guest's second file: a breakpoint there has something to stop.
+    { id: 'second', component: lineWalkRef, label: 'Second', attrs: { 'inject.scale': '2' } },
+  ],
+  connections: [
+    {
+      id: 'first-second',
+      from: { node: 'first', port: 'out' },
+      to: { node: 'second', port: 'in' },
+    },
+  ],
+};
+
+/** Guests written in Rust, C and Zig, each feeding the next, all built with debug info. */
+const cLines: GraphJson = {
+  metadata: {
+    name: 'demo-c-lines',
+    description:
+      'A guest written in Rust feeding one written in C, which feeds one written in Zig, to step through each.',
+  },
+  components: allComponents,
+  nodes: [
+    {
+      id: 'rust',
+      component: lineWalkRef,
+      label: 'Rust',
+      // `scale` runs `scale.rs`, the guest's second file.
+      attrs: { 'inject.in': '5', 'inject.scale': '2' },
+    },
+    // `scale` runs `scale.c`, the guest's second file.
+    {
+      id: 'c',
+      component: cWalkRef,
+      label: 'C',
+      attrs: { 'inject.kinds': '4', 'inject.scale': '2' },
+    },
+    // `scale` runs `scale.zig`, the guest's second file.
+    {
+      id: 'zig',
+      component: zigWalkRef,
+      label: 'Zig',
+      attrs: { 'inject.kinds': '4', 'inject.scale': '2' },
+    },
+  ],
+  connections: [
+    {
+      id: 'rust-c',
+      from: { node: 'rust', port: 'out' },
+      to: { node: 'c', port: 'in' },
+    },
+    {
+      id: 'c-zig',
+      from: { node: 'c', port: 'out' },
+      to: { node: 'zig', port: 'in' },
+    },
+  ],
+};
+
 const demos: Record<string, Demo> = {
+  spin: { graph: spin, select: 'busy' },
+  lines: { graph: lines, select: 'first' },
+  'c-lines': { graph: cLines, select: 'c' },
   'port-kinds': {
     graph: portKinds,
     select: 'relay-a',
@@ -465,105 +562,39 @@ const demos: Record<string, Demo> = {
     select: 'gray',
   },
   webgpu: { graph: edgeGraph('WebGPU'), select: 'edges' },
-  webnn: { graph: edgeGraph('WebNN'), select: 'edges', accelerator: webnn },
+  webnn: { graph: edgeGraph('WebNN'), select: 'edges' },
   tensors: { graph: tensorGraph('CPU'), select: 'edges' },
-  'tensors-webgpu': { graph: tensorGraph('WebGPU'), select: 'edges', tensors: webgpuTensors },
-  'tensors-webnn': { graph: tensorGraph('WebNN'), select: 'edges', tensors: webnnTensors },
+  'tensors-webgpu': { graph: tensorGraph('WebGPU'), select: 'edges' },
+  'tensors-webnn': { graph: tensorGraph('WebNN'), select: 'edges' },
   camera: { graph: cameraGraph('CPU'), select: 'edges' },
-  'camera-webgpu': { graph: cameraGraph('WebGPU'), select: 'edges', tensors: webgpuTensors },
-  'camera-webnn': { graph: cameraGraph('WebNN'), select: 'edges', tensors: webnnTensors },
+  'camera-webgpu': { graph: cameraGraph('WebGPU'), select: 'edges' },
+  'camera-webnn': { graph: cameraGraph('WebNN'), select: 'edges' },
 };
-
-// -- External capabilities (JS implementations for host-provided imports) -----
-
-/**
- * Implements `test:math/ops@0.1.0` in pure JS for the `calc` component.
- * Demonstrates sync, async, and streaming capability provision.
- */
-function mathOps() {
-  let callCount = 0;
-  return {
-    double: (x: number) => {
-      callCount++;
-      return x * 2;
-    },
-    slowDouble: async (x: number) => x * 2,
-    count: async function* (n: number) {
-      for (let i = 0; i < n; i++) yield i;
-    },
-    calls: () => callCount,
-  };
-}
-
-/**
- * Implements `test:mqtt/source@0.1.0` in pure JS for the `mqtt-node`.
- * Returns canned sensor readings as byte buffers, then `undefined` to
- * signal end-of-feed.
- */
-function mqttSource() {
-  const feed = [
-    new Uint8Array([0x48, 0x45, 0x4c, 0x4c, 0x4f]), // "HELLO"
-    new Uint8Array([0x74, 0x65, 0x6d, 0x70, 0x3a, 0x32, 0x33]), // "temp:23"
-    new Uint8Array([0x6f, 0x6b]), // "ok"
-  ];
-  let index = 0;
-  return {
-    nextMessage: () => (index < feed.length ? feed[index++] : undefined),
-  };
-}
-
-/** What runs `test:accel/cnn`: chosen by the demo loaded. */
-let cnn: Cnn = cpu();
-
-/**
- * `test:data/tensor`, over the backend the demo loaded chose: one import
- * object for every node, so a tensor one node makes is one another takes.
- */
-let tensorBackend = cpuTensors();
-let tensorImport = tensors(tensorBackend);
-
-/** `test:camera/camera`, its frames among those tensors. */
-let cameraImport = camera(tensorBackend, tensorImport.Tensor);
-
-/** Per-node capability instances (fresh state per instantiation). */
-const capInstances = new Map<string, Record<string, object>>();
-
-function capabilities(node: string, capability: Capability): object | undefined {
-  const iface = capability.implements ?? capability.interface;
-  if (iface.startsWith('wasi:clocks/monotonic-clock')) return monotonicClock;
-  if (iface.startsWith('wasi:webgpu/webgpu')) return webgpu;
-  if (iface.startsWith('test:accel/cnn')) return cnn;
-  if (iface.startsWith('test:data/tensor')) return tensorImport;
-  if (iface.startsWith('test:camera/camera')) return cameraImport;
-  if (iface.startsWith('test:math/ops')) {
-    let instances = capInstances.get(node);
-    if (!instances) {
-      instances = {};
-      capInstances.set(node, instances);
-    }
-    if (!instances[iface]) instances[iface] = mathOps();
-    return instances[iface];
-  }
-  if (iface.startsWith('test:mqtt/source')) {
-    let instances = capInstances.get(node);
-    if (!instances) {
-      instances = {};
-      capInstances.set(node, instances);
-    }
-    if (!instances[iface]) instances[iface] = mqttSource();
-    return instances[iface];
-  }
-  return undefined;
-}
 
 // -- Load and display ---------------------------------------------------------
 
-async function fetchWasm(name: string): Promise<Uint8Array> {
-  const url = new URL(`../components/${name}.wasm`, import.meta.url);
+/**
+ * A guest's source, by the path its debug info gives. The dev server can read it, if it is under
+ * the repository. A built page has no such server, and shows only which lines have code.
+ */
+async function sources(file: string): Promise<string | undefined> {
+  const response = await fetch(`/@fs${file}`);
+  const type = response.headers.get('content-type') ?? '';
+  return response.ok && !type.includes('html') ? response.text() : undefined;
+}
+
+/** A guest, as built with debug info if `debug`: those are big, so left out of a built page. */
+async function fetchWasm(name: string, debug: boolean): Promise<Uint8Array> {
+  const url = debug
+    ? new URL(/* @vite-ignore */ `../components/debug/${name}.wasm`, import.meta.url)
+    : new URL(`../components/${name}.wasm`, import.meta.url);
   const resp = await fetch(url);
-  if (!resp.ok)
-    throw new Error(`Could not fetch ${name}.wasm (${resp.status}). Run \`pnpm setup\`.`);
-  return new Uint8Array(await resp.arrayBuffer());
+  const bytes = new Uint8Array(await resp.arrayBuffer());
+  // A dev server answers for a file it does not have with a page.
+  if (!resp.ok || bytes[0] !== 0 || bytes[1] !== 0x61) {
+    throw new Error(`Could not fetch ${url.pathname} (${resp.status}). Run \`pnpm setup\`.`);
+  }
+  return bytes;
 }
 
 /** The demo the page's `?graph=` names, the port kinds one by default. */
@@ -590,16 +621,14 @@ async function loadDemo(): Promise<void> {
   statusEl.textContent = 'Fetching test components...';
 
   try {
-    if (demo.accelerator) cnn = await demo.accelerator();
-    if (demo.tensors) {
-      tensorBackend = await demo.tensors();
-      tensorImport = tensors(tensorBackend);
-      cameraImport = camera(tensorBackend, tensorImport.Tensor);
-    }
+    // Only with `?debug`: it slows every guest with debug info. An isolated page is what can
+    // stop on a line at all, so only that is worth the debug builds.
+    const debug = new URLSearchParams(location.search).has('debug');
+    const debugBuilds = debug && crossOriginIsolated;
     const components: ComponentSource[] = await Promise.all(
       GUESTS.map(async (guest) => ({
         id: `test:${guest}/${guest}@0.1.0`,
-        bytes: await fetchWasm(guest),
+        bytes: await fetchWasm(guest, debugBuilds),
       })),
     );
 
@@ -615,7 +644,17 @@ async function loadDemo(): Promise<void> {
     }
     const wasm = new Uint8Array(await wasmResp.arrayBuffer());
 
-    await controller.load({ graph: demo.graph, components, wasm, capabilities });
+    const worker = () => {
+      // Named for its demo, which says what its capabilities run on.
+      const made = new Worker(new URL('./session-worker.ts', import.meta.url), {
+        type: 'module',
+        name,
+      });
+      serveCameraFrames(made);
+      return made;
+    };
+
+    await controller.load({ graph: demo.graph, components, wasm, worker, lines: debug, sources });
 
     statusEl.textContent = 'Computing layout...';
     await controller.autoLayout();
@@ -632,6 +671,8 @@ async function loadDemo(): Promise<void> {
 function updateStatus(): void {
   const error = controller.compileError;
   const mode = controller.mode;
+  // A step can leave a stream going, with no run under way.
+  const running = [...controller.nodes.values()].filter((node) => node.phase === 'running');
   let state: 'ready' | 'running' | 'paused' | 'error';
   let text: string;
   if (error) {
@@ -643,10 +684,19 @@ function updateStatus(): void {
   } else if (mode === 'paused') {
     state = 'paused';
     const node = controller.pausedNode;
-    text = `Paused${node ? ` at ${node}` : ''}. Click Resume to continue.`;
+    const line = controller.lineStop;
+    const inStream = controller.islands.some(
+      (group) => group.length > 1 && group.includes(node ?? ''),
+    );
+    text = line
+      ? `Stopped at line ${line.line} of ${line.file.split('/').at(-1)}${line.node || node ? ` in ${line.node ?? node}` : ''}. Over, Into and Out move through its code; Next node finishes it.`
+      : `Paused before node ${node ?? '?'}. Next node runs it${controller.lineFiles.length > 0 ? ', Into goes into its code' : ''}.${inStream ? ' It runs once per stream: to stop on each item, stop on a line of its code.' : ''}`;
   } else if (mode === 'error') {
     state = 'error';
     text = 'The run stopped on an error. The timeline says what failed.';
+  } else if (running.length > 0) {
+    state = 'running';
+    text = `Still running — ${running.length} of ${controller.nodes.size} nodes. Click Stop to end them.`;
   } else {
     state = 'ready';
     text = `Graph compiles — ${controller.nodes.size} nodes, ${controller.edges.length} edges. Click Run or Step to execute.`;

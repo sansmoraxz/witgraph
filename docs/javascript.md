@@ -99,9 +99,139 @@ streams the nodes still have open, so a node writing one in the background
 stops instead of running on, and a generation the scheduler abandons (on a
 cancel or shutdown) has its streams closed the same way.
 
+## In a worker
+
+A node runs on the thread its session is on, so one that spins holds up everything else
+there, and a page that is busy holds up the nodes. `serveSession` puts a session in a
+worker, and `RemoteSession` is the same session seen from the page:
+
+```ts
+// worker.ts
+import { serveSession } from 'witgraph-loader';
+
+serveSession(self, {
+  capabilities: (_node, capability) =>
+    capability.interface === 'demo:caps/clock@0.1.0' ? clock : undefined,
+  views: { tensor: tensorView },
+});
+```
+
+```ts
+// the page
+const worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
+const session = await RemoteSession.load(worker, {
+  graph,
+  components,
+  wasm,
+  observed: [['camera', 'frames']],
+  onHandle: ({ node, port, shown }) => draw(shown),
+});
+await session.graph.inject('scale', 'factor', 10);
+await session.tick();
+await session.graph.readOutput('scale', 'out');
+session.dispose();
+```
+
+Functions and resources can't cross, so a few things differ from a `Session`:
+
+- **Capabilities are provided in the worker**, and so has to be whatever they use. Most of
+  the web platform is there (WebGPU, WebNN, timers, `fetch`). What only a page has, like
+  opening a camera, it does for the worker: the demo's `data/camera-page.ts` sends it
+  `VideoFrame`s.
+- **Handles stay in the worker.** A `HandleView`, named for the viewer an output asks for,
+  says what the page is shown of one: `keep` takes a reference as it passes, and `read`
+  makes a value of it, which can be cloned. Reads run one at a time for each output, and
+  what arrives meanwhile waits, the newest only, so a stream of handles is sampled as fast
+  as it reads back. With no view, a handle is described by its `toString`, or its resource.
+- **Hooks run on the page, and most do not wait.** `beforeRun` is told each run, but only
+  those `holds` names wait for what it returns (`holdAt` changes them, from the next run to
+  start), so a busy page does not hold up the rest. `afterRun` does not wait.
+- **Only what is observed crosses.** `onStreamItem`, `onFutureValue` and `onHandle` are told
+  of the outputs in `observed` (`observeOnly` changes them), as each item is cloned to get
+  there.
+- **`mocks` run on the page**, on inputs and outputs that can be cloned.
+- **What needs no waiting is as last reported.** `nodeState`, `takeTrace` and `takeFaults`
+  read what the worker last sent, which it does as things happen, at most every 16 ms. A
+  tick's reply comes after the state as it ended, and `graph.sync()` waits for the state as
+  it is. `onState` says when it has moved. `cancel`, `rerun` and `shutdown` return at once,
+  and stay in order with everything else asked of the session.
+
+A value that can't be cloned rejects the call that asked for it. One worker serves any
+number of sessions. `endWorker(worker)` is the only way to end a node that spins, since
+the worker never gets to read a `shutdown`. It ends all of them, and what waits on them
+rejects. A `MessagePort` will do
+for `self` and `worker`, with `serveSession` on either side of it, even on one thread.
+
+### Stopping on a source line
+
+Debugging is off unless you ask for it, as **it slows a graph down significantly**. Load with
+`lines`, and a guest built with debug info can be stopped on any line of its source. A browser
+lets a page set no breakpoint in WebAssembly, so each line gets a probe as the graph loads, which
+checks a flag and carries on. That can slow a tight loop by half, even with no breakpoint set, and
+the unoptimized build it wants is slower still. Leave it off for anything but debugging: without
+`lines`, guests run as they were built, with nothing added.
+
+```ts
+const session = await RemoteSession.load(worker, {
+  graph,
+  components,
+  wasm,
+  lines: { onStop: (stop) => show(stop.file, stop.line, stop.node, stop.frames) },
+});
+const { lines } = session;
+// `file` from `lines.filesOf(node)`, or `lines.files` for every node's. It returns the line it
+// came to. `{ node }` stops only that node; `'every-node'` each one whose guest has the line.
+lines.setBreakpoint({ node: 'walker' }, file, 42);
+// `stop.frames` is the stack: `{ function, file?, line? }`, the line a caller's call is on.
+void session.tick();
+// ... `onStop` says where it stopped, and what its variables hold; then one of:
+lines.stepOver();
+lines.stepIn();
+lines.stepOut();
+lines.resume();
+```
+
+`pause()` stops at the next line any guest reaches (`cancelPause()` takes it back if none has
+reached it yet). It and `setBreakpoint` take effect at once, even on a guest in a loop that never
+returns to its worker. A breakpoint on a line with no code comes to the next that has some. Two
+nodes of one component run the same lines: one set for a node stops it alone, and the other runs
+past at no cost. One set for a node and one for every node are two, each cleared on its own. A
+step stays with its guest: others run on past their probes.
+
+- **The page must be cross-origin isolated**, for the shared memory this goes through: serve
+  it with `Cross-Origin-Opener-Policy: same-origin` and
+  `Cross-Origin-Embedder-Policy: require-corp`. It must be a real worker too, as a stop blocks
+  its thread.
+- **Variables come with the stop**, in `stop.variables`: `{ name, type, value, children }`,
+  with `value` on one line and `children` to look into, read as the guest stopped since it
+  cannot be asked later. They are those in scope at that line of the innermost function: its
+  callers' locals are out of reach from outside them. Rust's `String`, `Vec`, slices, enums and
+  `Option` read as their source would write them, and so do C's structs, unions, arrays, enums,
+  `char`s and `char *` strings (`{ .x = 3, .y = 2.5 }`, `const char *`) and Zig's structs,
+  slices, optionals, tagged unions and `[]const u8` strings, by the language the debug info
+  names; anything else field by field. Text, lists
+  and nesting are cut off past a limit. A function's parameters hold nonsense on its opening line,
+  before it has stored them, so a step goes past that line, though a breakpoint set on it stops
+  there. Optimizing leaves few variables to read: at `opt-level = 0` you get them all, and above
+  that most show as `<optimized out>`, or are not listed at all.
+- **Stopped, the worker answers nothing.** All its guests are stopped with it, and what you ask
+  of the session waits, until `resume()` or a step. `dispose()` lets the guest go first, and
+  `endWorker` ends it where it is.
+- **Build the guest with debug info**, and `opt-level = 0` for exact lines: optimizing leaves
+  some lines with no code of their own. A guest with none has no lines, and runs as usual.
+- **Only the guest's own lines** have probes: not the standard library's, or a dependency's.
+  Stepping stays out of those, and so does their cost. Which they are is decided by
+  `lines: { include, exclude, anchor, known }`: by default, what is under the directory the
+  guest's `run` was compiled in, less the libraries witgraph knows of.
+  `lines: { exclude: ['**/bindings/**'] }` leaves out generated bindings,
+  `lines: { include: ['/home/me/project/**'], exclude: ['**'] }` picks only files under that
+  directory, and `lines: { all: true }` puts probes on every line, at about twice the time.
+  Functions all on one line, such as what a macro generates, are stepped past.
+
 ## Differences from wasmtime
 
-- No fuel or memory limits, so a node that spins blocks the thread.
+- No fuel or memory limits, so a node that spins blocks its thread. In a
+  [worker](#in-a-worker) that thread is not the page's.
 - A generation ends when every `run` has returned, without waiting for
   background work such as a stream writer.
 - Nodes are async, so the browser needs JSPI.

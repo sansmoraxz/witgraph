@@ -6,10 +6,18 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readdir, readFile, stat } from 'node:fs/promises';
-import { afterEach, test } from 'node:test';
+import { after, afterEach, test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { MessageChannel, Worker } from 'node:worker_threads';
 import { monotonicClock } from '@bytecodealliance/preview3-shim/clocks';
-import type { Capability, ComponentSource } from 'witgraph-loader';
+import {
+  type Capability,
+  type ComponentSource,
+  type Endpoint,
+  type ServeOptions,
+  type SessionWorker,
+  serveSession,
+} from 'witgraph-loader';
 import { EditorController } from '../src/controller/editor-controller.ts';
 import type { EditorLoadOptions, GraphJson } from '../src/controller/types.ts';
 import { registerViewer } from '../src/viewers/registry.ts';
@@ -48,6 +56,8 @@ const wasm = await readFile(
 );
 
 const ids: Record<string, string> = {
+  'line-walk': 'test:line-walk/line-walk@0.1.0',
+  'busy-loop': 'test:busy-loop/busy-loop@0.1.0',
   echo: 'test:echo/echo@0.1.0',
   relay: 'test:relay/relay@0.1.0',
   'video-source': 'test:video-source/video-source@0.1.0',
@@ -86,10 +96,26 @@ afterEach(() => {
 type Connection = [id: string, from: string, to: string, feedback?: boolean];
 
 /** Loads an EditorController over the named guests, disposed after the test. */
+const ports: { close(): void }[] = [];
+after(() => {
+  for (const port of ports.splice(0)) port.close();
+});
+
+/**
+ * What a session runs over: the worker's side served here, where a test can reach what the
+ * worker provides. `packages/witgraph-editor-demo` runs over a real one.
+ */
+function served(options: ServeOptions = {}): Endpoint {
+  const { port1, port2 } = new MessageChannel();
+  ports.push(port1, port2);
+  serveSession(port2 as unknown as Endpoint, options);
+  return port1 as unknown as Endpoint;
+}
+
 async function loadController(
   nodes: [string, string][],
   connections: Connection[] = [],
-  options: Partial<EditorLoadOptions> = {},
+  { capabilities, views, ...options }: Partial<EditorLoadOptions> & ServeOptions = {},
 ): Promise<EditorController> {
   const used = [...new Set(nodes.map(([, guest]) => guest))];
   const components = await Promise.all(used.map(guestSource));
@@ -109,7 +135,8 @@ async function loadController(
     })),
   };
   const controller = new EditorController();
-  await controller.load({ graph, components, wasm, ...options });
+  const worker = served({ capabilities, views });
+  await controller.load({ graph, components, wasm, worker: () => worker, ...options });
   controllers.push(controller);
   return controller;
 }
@@ -155,9 +182,9 @@ test('the catalog describes a component by the docs it carries', async () => {
 
 test('step and read output', async () => {
   const controller = await loadController([['a', 'echo']]);
-  controller.injectValue('a', 'in', '5');
-  await controller.step();
-  assert.equal(controller.readOutputWave('a', 'out'), '5');
+  await controller.injectValue('a', 'in', '5');
+  await controller.tick();
+  assert.equal(await controller.readOutputWave('a', 'out'), '5');
 });
 
 test('run settles the graph', async () => {
@@ -168,16 +195,16 @@ test('run settles the graph', async () => {
     ],
     [['c', 'a.out', 'b.in']],
   );
-  controller.injectValue('a', 'in', '5');
+  await controller.injectValue('a', 'in', '5');
   await controller.run();
-  assert.equal(controller.readOutputWave('a', 'out'), '5');
-  assert.equal(controller.readOutputWave('b', 'out'), '5');
+  assert.equal(await controller.readOutputWave('a', 'out'), '5');
+  assert.equal(await controller.readOutputWave('b', 'out'), '5');
 });
 
 test('breakpoint pauses execution', async () => {
   const controller = await loadController([['a', 'echo']]);
   controller.toggleBreakpoint('a');
-  controller.injectValue('a', 'in', '5');
+  await controller.injectValue('a', 'in', '5');
 
   const paused = new Promise<void>((resolve) => {
     controller.addEventListener('state-changed', function handler() {
@@ -195,6 +222,581 @@ test('breakpoint pauses execution', async () => {
   controller.resumeBreakpoint();
   await runPromise;
   assert.equal(controller.mode, 'idle');
+});
+
+test('several nodes at breakpoints at once each wait for their own resume', async () => {
+  const controller = await loadController([
+    ['a', 'echo'],
+    ['b', 'echo'],
+  ]);
+  controller.toggleBreakpoint('a');
+  controller.toggleBreakpoint('b');
+  const running = controller.run();
+  const held = () => controller.pausedNode;
+  for (let at = 0; at < 200 && held() === null; at++) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  const first = held();
+  assert.ok(first === 'a' || first === 'b', `paused at ${first}`);
+  assert.equal(controller.mode, 'paused');
+  assert.equal(controller.breakpointState?.node, first);
+
+  // Both reach theirs in one pass, and the second must not take the place of the first.
+  for (let at = 0; at < 20; at++) await new Promise((resolve) => setTimeout(resolve, 5));
+  controller.resumeBreakpoint();
+  assert.equal(controller.mode, 'paused', 'the other is still held');
+  assert.equal(held(), first === 'a' ? 'b' : 'a');
+  controller.resumeBreakpoint();
+  await running;
+  assert.equal(controller.mode, 'idle');
+  assert.equal(held(), null);
+  assert.equal(controller.nodes.get('a')?.phase, 'idle');
+  assert.equal(controller.nodes.get('b')?.phase, 'idle');
+});
+
+test('stopping releases every node at a breakpoint', async () => {
+  const controller = await loadController([
+    ['a', 'echo'],
+    ['b', 'echo'],
+  ]);
+  controller.toggleBreakpoint('a');
+  controller.toggleBreakpoint('b');
+  const running = controller.run();
+  for (let at = 0; at < 200 && controller.pausedNode === null; at++) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  for (let at = 0; at < 20; at++) await new Promise((resolve) => setTimeout(resolve, 5));
+  controller.stop();
+  await running;
+  assert.equal(controller.pausedNode, null);
+  assert.notEqual(controller.mode, 'paused');
+});
+
+/** Waits until `ready`, which something else makes so. */
+async function eventually(ready: () => boolean): Promise<void> {
+  for (let at = 0; at < 400 && !ready(); at++) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.ok(ready(), 'it never happened');
+}
+
+test('steps walk a graph one node at a time, then start over', async () => {
+  const controller = await loadController(
+    [
+      ['a', 'echo'],
+      ['b', 'echo'],
+      ['c', 'echo'],
+    ],
+    [
+      ['ab', 'a.out', 'b.in'],
+      ['bc', 'b.out', 'c.in'],
+    ],
+  );
+  const phases = () => [...controller.nodes.values()].map((node) => node.phase);
+  await controller.injectValue('a', 'in', '5');
+
+  await controller.step();
+  assert.equal(controller.mode, 'paused');
+  assert.equal(controller.pausedNode, 'a', 'stopped before anything has run');
+  assert.equal(controller.selectedNode, 'a', 'and shown');
+  assert.deepEqual(phases(), ['pending', 'pending', 'pending']);
+  assert.deepEqual(controller.breakpointState?.inputs, { in: 5 });
+
+  await controller.step();
+  assert.equal(controller.pausedNode, 'b');
+  assert.deepEqual(phases(), ['idle', 'pending', 'pending']);
+  assert.deepEqual(controller.breakpointState?.inputs, { in: 5 });
+
+  await controller.step();
+  assert.equal(controller.pausedNode, 'c');
+  assert.deepEqual(phases(), ['idle', 'idle', 'pending']);
+
+  await controller.step();
+  await eventually(() => controller.mode === 'idle');
+  assert.equal(controller.pausedNode, null);
+  assert.deepEqual(phases(), ['idle', 'idle', 'idle']);
+
+  // Past the end, the next step starts over, as stepping a finished program would.
+  await controller.step();
+  assert.equal(controller.mode, 'paused');
+  assert.equal(controller.pausedNode, 'a');
+  assert.deepEqual(
+    controller.traceEvents.filter((e) => e.event === 'error'),
+    [],
+  );
+  controller.stop();
+});
+
+test('a step goes on from a breakpoint, and continue goes on to the next', async () => {
+  const controller = await loadController(
+    [
+      ['a', 'echo'],
+      ['b', 'echo'],
+      ['c', 'echo'],
+    ],
+    [
+      ['ab', 'a.out', 'b.in'],
+      ['bc', 'b.out', 'c.in'],
+    ],
+  );
+  controller.toggleBreakpoint('a');
+  controller.toggleBreakpoint('c');
+  const running = controller.run();
+  await eventually(() => controller.pausedNode === 'a');
+  assert.equal(controller.mode, 'paused');
+
+  await controller.step();
+  assert.equal(controller.pausedNode, 'b', 'held for the step, with no breakpoint of its own');
+
+  // Continue stops at the next breakpoint.
+  await controller.run();
+  await eventually(() => controller.pausedNode === 'c');
+  assert.equal(controller.nodes.get('b')?.phase, 'idle');
+
+  controller.resumeBreakpoint();
+  await running;
+  assert.equal(controller.mode, 'idle');
+});
+
+test('what finishes during a pause does not go on showing as running', async () => {
+  // Started in one pass: when `a` returns, `b` is already waiting to be stepped to.
+  const controller = await loadController([
+    ['a', 'echo'],
+    ['b', 'echo'],
+  ]);
+  await controller.step();
+  assert.equal(controller.pausedNode, 'a');
+  await controller.step();
+  assert.equal(controller.pausedNode, 'b');
+  await eventually(() => controller.nodes.get('a')?.phase === 'idle');
+  assert.equal(controller.nodes.get('b')?.phase, 'pending');
+
+  // Nor what a breakpoint does not hold, which runs on beside it.
+  controller.stop();
+  await eventually(() => controller.mode === 'idle');
+  controller.toggleBreakpoint('a');
+  const running = controller.run();
+  await eventually(() => controller.pausedNode === 'a');
+  await eventually(() => controller.nodes.get('b')?.phase === 'idle');
+  assert.equal(controller.nodes.get('a')?.phase, 'pending');
+  controller.resumeBreakpoint();
+  await running;
+  assert.equal(controller.mode, 'idle');
+});
+
+test('a breakpoint fires when running a graph that has finished', async () => {
+  const controller = await loadController([['a', 'echo']]);
+  await controller.run();
+  assert.equal(controller.mode, 'idle');
+  controller.toggleBreakpoint('a');
+  const running = controller.run();
+  await eventually(() => controller.pausedNode === 'a');
+  controller.resumeBreakpoint();
+  await running;
+  assert.equal(controller.mode, 'idle');
+});
+
+test('pausing a run holds what would start next', async () => {
+  const controller = await loadController(
+    [
+      ['a', 'relay'],
+      ['b', 'relay'],
+    ],
+    [
+      ['loop', 'a.out', 'a.in', true],
+      ['ab', 'a.out', 'b.in'],
+    ],
+  );
+  await controller.injectValue('a', 'in', '1');
+  // Adding one each time round, it never settles.
+  await controller.injectValue('a', 'add', '1');
+  const running = controller.run();
+  await eventually(() => controller.mode === 'running');
+  controller.pause();
+  assert.equal(controller.mode, 'paused');
+  await eventually(() => controller.pausedNode !== null);
+  await controller.step();
+  assert.ok(controller.pausedNode !== null, 'the loop goes on, a node at a time');
+  controller.resumeBreakpoint();
+  assert.equal(controller.mode, 'running');
+  controller.stop();
+  await running;
+});
+
+test('restarting runs the graph again from the top', async () => {
+  const controller = await loadController([['a', 'echo']]);
+  await controller.run();
+  const started = () => controller.traceEvents.filter((e) => e.event === 'run-started').length;
+  const before = started();
+  await controller.restart();
+  assert.equal(controller.mode, 'idle');
+  assert.ok(started() > before, 'it ran again');
+});
+
+test('stepping with nothing held, or stepping while running, does no harm', async () => {
+  const controller = await loadController([['a', 'echo']]);
+  controller.toggleBreakpoint('a');
+  const running = controller.run();
+  await eventually(() => controller.pausedNode === 'a');
+  await controller.tick();
+  assert.equal(controller.mode, 'paused', 'a tick waits, as one is under way');
+  controller.resumeBreakpoint();
+  await running;
+  assert.deepEqual(
+    controller.traceEvents.filter((e) => e.event === 'error'),
+    [],
+  );
+});
+
+/** Makes real workers, counting those made and ended. */
+function realWorkers(): { make: () => SessionWorker; made: number; ended: number } {
+  const counts = {
+    made: 0,
+    ended: 0,
+    make(): SessionWorker {
+      counts.made += 1;
+      const { port1, port2 } = new MessageChannel();
+      ports.push(port1);
+      const worker = new Worker(
+        new URL('../../witgraph-loader/test-support/remote-worker.ts', import.meta.url),
+        { workerData: { port: port2 }, transferList: [port2] },
+      );
+      return Object.assign(port1 as unknown as Endpoint, {
+        terminate() {
+          counts.ended += 1;
+          return worker.terminate();
+        },
+      });
+    },
+  };
+  return counts;
+}
+
+test('stop ends a worker whose node spins, and loads the graph in another', async () => {
+  const workers = realWorkers();
+  const controller = await loadController([['busy', 'busy-loop']], [], { worker: workers.make });
+  await controller.injectValue('busy', 'action', 'spin');
+  const running = controller.run();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(controller.mode, 'running');
+
+  await controller.stop();
+  await running;
+  assert.equal(controller.mode, 'idle', 'it is no longer running');
+  assert.deepEqual([workers.made, workers.ended], [2, 1]);
+  assert.ok(
+    controller.traceEvents.some(
+      (e) => e.event === 'warning' && /`busy` did not stop/.test(e.message ?? ''),
+    ),
+    'and the timeline says why',
+  );
+
+  // It kept its inputs, so it spins again, and that can be stopped too.
+  const again = controller.run();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await controller.stop();
+  await again;
+  assert.deepEqual([workers.made, workers.ended], [3, 2]);
+
+  // Told otherwise, the new worker runs it as any other.
+  await controller.injectValue('busy', 'action', 'finish');
+  await controller.run();
+  assert.equal(controller.mode, 'idle');
+  assert.equal(await controller.readOutput('busy', 'done'), 1);
+
+  controller.dispose();
+  controllers.splice(controllers.indexOf(controller), 1);
+  assert.deepEqual([workers.made, workers.ended], [3, 3], 'none is left behind');
+});
+
+test('stop leaves a worker that answers alone', async () => {
+  const workers = realWorkers();
+  const controller = await loadController(
+    [
+      ['prod', 'stream-producer'],
+      ['take', 'stream-consumer'],
+    ],
+    [['pt', 'prod.items', 'take.items']],
+    { worker: workers.make },
+  );
+  const running = controller.run();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  await controller.stop();
+  await running;
+  assert.equal(controller.mode, 'idle');
+  assert.deepEqual([workers.made, workers.ended], [1, 0]);
+  controller.dispose();
+  controllers.splice(controllers.indexOf(controller), 1);
+});
+
+const lineWalkSource = await readFile(
+  new URL('test-fixtures/test-components/guests/line-walk/src/lib.rs', root),
+  'utf8',
+);
+
+/** The line of the `// mark: {name}` comment in `line-walk`'s source. */
+function mark(name: string): number {
+  const at = lineWalkSource.split('\n').findIndex((line) => line.endsWith(`// mark: ${name}`));
+  assert.ok(at >= 0, `no mark \`${name}\``);
+  return at + 1;
+}
+
+/** A graph of `line-walk` in a real worker, for stopping on its lines. */
+async function loadLines(
+  connections: Connection[] = [],
+  nodes: [string, string][] = [['a', 'line-walk']],
+) {
+  const workers = realWorkers();
+  const controller = await loadController(nodes, connections, {
+    worker: workers.make,
+    lines: true,
+    sources: (file) => (file.endsWith('line-walk/src/lib.rs') ? lineWalkSource : undefined),
+  });
+  const [file] = controller.lineFiles;
+  assert.ok(file?.endsWith('line-walk/src/lib.rs'), `${controller.lineFiles}`);
+  return { controller, file, workers };
+}
+
+const lineOf = (controller: EditorController) => controller.lineStop?.line;
+
+test('a run stops on a line, shows it, and goes on from it by step or continue', async () => {
+  const { controller, file } = await loadLines();
+  assert.ok(controller.linesOf(file).includes(mark('walk-first')));
+  assert.equal(await controller.sourceOf(file), lineWalkSource);
+
+  controller.toggleLineBreakpoint(file, mark('walk-first'));
+  assert.deepEqual(controller.lineBreakpoints(file), [
+    { scope: 'every-node', file, line: mark('walk-first') },
+  ]);
+  await controller.injectValue('a', 'in', '5');
+  const running = controller.run();
+  await eventually(() => controller.lineStop !== null);
+  assert.equal(controller.mode, 'paused');
+  assert.equal(lineOf(controller), mark('walk-first'));
+  assert.equal(controller.pausedNode, 'a');
+  assert.equal(controller.selectedNode, 'a', 'and its node is shown');
+
+  await controller.stepOver();
+  assert.equal(lineOf(controller), mark('walk-second'), 'over the call');
+  assert.equal(
+    controller.lineStop?.variables.find(({ name }) => name === 'a')?.value,
+    '6',
+    'and shows what it came to',
+  );
+  await controller.stepIn();
+  assert.match(controller.lineStop?.frames[0].function ?? '', /add/);
+  await controller.stepOut();
+  assert.match(controller.lineStop?.frames[0].function ?? '', /walk/);
+
+  controller.resumeBreakpoint();
+  assert.equal(controller.lineStop, null);
+  await running;
+  assert.equal(controller.mode, 'idle');
+  assert.equal(await controller.readOutput('a', 'out'), 8);
+});
+
+test('a line breakpoint stops every node, or narrowed, that node alone', async () => {
+  const { controller, file } = await loadLines(
+    [['ab', 'a.out', 'b.in']],
+    [
+      ['a', 'line-walk'],
+      ['b', 'line-walk'],
+    ],
+  );
+  const line = mark('walk-first');
+  // A click's stops every node; narrowed, only `b`. A line has one.
+  controller.toggleLineBreakpoint(file, line);
+  assert.deepEqual(controller.lineBreakpoints(file), [{ scope: 'every-node', file, line }]);
+  controller.setLineBreakpoint(file, line, { node: 'b' });
+  assert.deepEqual(controller.lineBreakpoints(file), [{ scope: { node: 'b' }, file, line }]);
+  assert.deepEqual(controller.lineBreakpointAt(file, line), { scope: { node: 'b' }, file, line });
+  const running = controller.run();
+  await eventually(() => controller.lineStop !== null);
+  // The first stop is `b`'s: `a`, which runs first, ran past the line.
+  assert.equal(controller.lineStop?.node, 'b');
+
+  controller.setLineBreakpoint(file, line, { node: 'a' });
+  assert.deepEqual(controller.lineBreakpoints(file), [{ scope: { node: 'a' }, file, line }]);
+  // A click takes it away, whichever node it was for.
+  controller.toggleLineBreakpoint(file, line);
+  assert.deepEqual(controller.lineBreakpoints(file), []);
+  controller.resumeBreakpoint();
+  await eventually(() => controller.lineStop === null);
+  await controller.stop();
+  await running;
+});
+
+test('next node finishes the node stopped in, and pauses before the next', async () => {
+  const { controller, file } = await loadLines(
+    [['ab', 'a.out', 'b.in']],
+    [
+      ['a', 'line-walk'],
+      ['b', 'line-walk'],
+    ],
+  );
+  controller.toggleLineBreakpoint(file, mark('walk-first'));
+  const running = controller.run();
+  await eventually(() => controller.lineStop !== null);
+  assert.equal(controller.lineStop?.node, 'a');
+  controller.toggleLineBreakpoint(file, mark('walk-first'));
+
+  await controller.step();
+  assert.equal(controller.lineStop, null, 'no longer in code');
+  assert.equal(controller.mode, 'paused');
+  assert.equal(controller.pausedNode, 'b', 'held before the next, not run past it');
+  assert.equal(await controller.readOutput('a', 'out'), 3, 'with this one finished');
+
+  // From there, into that node's code.
+  await controller.stepIn();
+  assert.equal(controller.lineStop?.node, 'b');
+  controller.resumeBreakpoint();
+  await eventually(() => controller.lineStop === null);
+  await controller.stop();
+  await running;
+});
+
+test('a host can say which lines are its own', async () => {
+  const { file } = await loadLines();
+  const directory = file.slice(0, -'lib.rs'.length);
+  const workers = realWorkers();
+  const under = await loadController([['a', 'line-walk']], [], {
+    worker: workers.make,
+    lines: { include: [`${directory}**`], exclude: ['**'] },
+  });
+  const own = [file, file.replace(/lib\.rs$/, 'scale.rs')];
+  assert.deepEqual(under.lineFiles, own);
+  assert.deepEqual(under.lineFilesOf('a'), own, "the node's files are its guest's");
+  assert.deepEqual(under.lineFilesOf('nowhere'), []);
+  const nowhere = await loadController([['a', 'line-walk']], [], {
+    worker: realWorkers().make,
+    lines: { include: ['/nowhere/**'], exclude: ['**'] },
+  });
+  assert.deepEqual(nowhere.lineFiles, []);
+});
+
+test('a step never stops in what a macro generated', async () => {
+  const { controller, file } = await loadLines();
+  controller.toggleLineBreakpoint(file, mark('run-walk'));
+  const running = controller.run();
+  await eventually(() => controller.lineStop !== null);
+  controller.toggleLineBreakpoint(file, mark('run-walk'));
+  const seen: (number | undefined)[] = [];
+  while (controller.lineStop && seen.length < 40) {
+    seen.push(lineOf(controller));
+    await controller.stepIn();
+  }
+  assert.ok(seen.includes(mark('add-body')), `${seen}`);
+  assert.ok(!seen.includes(1), `the \`generate!\` line: ${seen}`);
+  await running;
+});
+
+test('stop ends a guest stopped on a line, in time, and its breakpoints stay', async () => {
+  const { controller, file, workers } = await loadLines();
+  controller.toggleLineBreakpoint(file, mark('walk-first'));
+  const running = controller.run();
+  await eventually(() => controller.lineStop !== null);
+
+  const started = performance.now();
+  await controller.stop();
+  await running;
+  assert.ok(performance.now() - started < 1500, 'it was not left to be taken for stuck');
+  assert.equal(controller.mode, 'idle');
+  assert.equal(controller.lineStop, null);
+  assert.deepEqual([workers.made, workers.ended], [1, 0], 'the worker answered');
+
+  // The next run stops there again.
+  assert.deepEqual(controller.lineBreakpoints(file), [
+    { scope: 'every-node', file, line: mark('walk-first') },
+  ]);
+  const again = controller.run();
+  await eventually(() => controller.lineStop !== null);
+  assert.equal(lineOf(controller), mark('walk-first'));
+  // Restarting runs on to it too, and is over only when that run is.
+  const restarted = controller.restart();
+  await eventually(() => controller.lineStop !== null && controller.mode === 'paused');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await eventually(() => controller.lineStop !== null);
+  await controller.stop();
+  await Promise.all([again, restarted]);
+  assert.equal(controller.mode, 'idle');
+});
+
+test('pausing stops a guest mid-spin, and stopping it from there ends it', async () => {
+  const { controller, workers } = await loadLines();
+  await controller.injectValue('a', 'spin', '4000000000');
+  const running = controller.run();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  controller.pause();
+  assert.equal(controller.mode, 'paused');
+  await eventually(() => controller.lineStop !== null);
+  assert.match(controller.lineStop?.frames[0].function ?? '', /spin/);
+
+  // Let go, it spins on with nothing in the way, so it is the worker that goes.
+  await controller.stop();
+  await running;
+  assert.equal(controller.mode, 'idle');
+  assert.deepEqual([workers.made, workers.ended], [2, 1]);
+});
+
+test('breakpoints stay through a reload, and a step in goes from a node into its code', async () => {
+  const { controller, file } = await loadLines();
+  // The node's: it goes with it when it is renamed.
+  controller.setLineBreakpoint(file, mark('walk-first'), { node: 'a' });
+  controller.moveNode('a', 10, 10);
+  await controller.injectValue('a', 'in', '1');
+  controller.renameNode('a', 'renamed');
+  await eventually(() => controller.nodes.has('renamed') && controller.lineFiles.length > 0);
+  const running = controller.run();
+  await eventually(() => controller.lineStop !== null);
+  assert.equal(controller.lineStop?.node, 'renamed');
+  assert.deepEqual(controller.lineBreakpoints(file), [
+    { scope: { node: 'renamed' }, file, line: mark('walk-first') },
+  ]);
+  controller.toggleLineBreakpoint(file, mark('walk-first'));
+  assert.deepEqual(controller.lineBreakpoints(file), []);
+  controller.resumeBreakpoint();
+  await running;
+
+  // Held at a node, stepping in stops at its first line.
+  const stepped = controller.step();
+  await stepped;
+  assert.equal(controller.pausedNode, 'renamed');
+  assert.equal(controller.lineStop, null);
+  await controller.stepIn();
+  assert.equal(controller.lineStop?.node, 'renamed');
+  await controller.stop();
+});
+
+test('lines are off unless asked for, even of a guest with debug info', async () => {
+  const controller = await loadController([['a', 'line-walk']]);
+  assert.deepEqual(controller.lineFiles, []);
+  assert.deepEqual(controller.linesOf('anything'), []);
+  await controller.injectValue('a', 'in', '5');
+  await controller.run();
+  assert.equal(controller.lineStop, null);
+  assert.equal(await controller.readOutput('a', 'out'), 8);
+});
+
+test('with no debug info or no way to stop, a graph has no lines, and runs', async () => {
+  const none = await loadController([['e', 'echo']], [], { lines: true });
+  assert.deepEqual(none.lineFiles, []);
+  await none.run();
+  assert.equal(none.mode, 'idle');
+
+  const scope = globalThis as { crossOriginIsolated?: boolean };
+  scope.crossOriginIsolated = false;
+  try {
+    const controller = await loadController([['e', 'echo']], [], { lines: true });
+    assert.deepEqual(controller.lineFiles, []);
+    assert.ok(
+      controller.traceEvents.some(
+        (e) => e.event === 'warning' && /shared memory/.test(e.message ?? ''),
+      ),
+      'and the timeline says why',
+    );
+  } finally {
+    delete scope.crossOriginIsolated;
+  }
 });
 
 test('moveNode updates position', async () => {
@@ -247,7 +849,7 @@ test('autoLayout positions nodes', async () => {
 
 test('trace events are collected', async () => {
   const controller = await loadController([['a', 'echo']]);
-  controller.injectValue('a', 'in', '5');
+  await controller.injectValue('a', 'in', '5');
   await controller.run();
   assert.ok(controller.traceEvents.length > 0, 'should have trace events after a run');
 });
@@ -294,11 +896,11 @@ test('a node previews the output its component declares a viewer for', async () 
 
   let changes = 0;
   controller.addEventListener('output-changed', () => changes++);
-  controller.injectValue('source', 'frames', '3');
+  await controller.injectValue('source', 'frames', '3');
   await controller.run();
   await pause(50);
   assert.ok(changes >= 1, 'stream items are announced');
-  assert.equal(controller.latestOutput('sink', 'count'), 3);
+  assert.equal(await controller.readOutput('sink', 'count'), 3);
 
   // Row 40, column 50: below the moving square.
   const rgb = (node: string) => {
@@ -351,7 +953,7 @@ test('a node is resized and its preview picked by undoable edits', async () => {
 test('a graph is not edited while it runs, until the run stops', async () => {
   const controller = await loadVideo();
   // Endless, paced: a run lasts until it is stopped.
-  controller.injectValue('source', 'fps', '200');
+  await controller.injectValue('source', 'fps', '200');
   assert.equal(controller.editable, true);
 
   const running = controller.run();
@@ -386,7 +988,7 @@ test('a graph is not edited while it runs, until the run stops', async () => {
 test('stop ends a stream still being written, and run starts it again', async () => {
   const controller = await loadVideo();
   // Endless, paced: a run lasts until it is stopped.
-  controller.injectValue('source', 'fps', '200');
+  await controller.injectValue('source', 'fps', '200');
   const frame = () => controller.latestOutput('gray', 'frames');
   const waitForFrame = async (previous: unknown) => {
     for (let i = 0; i < 400 && frame() === previous; i++) await pause(5);
@@ -416,20 +1018,20 @@ test('a stream output keeps its recent items and their count', async () => {
     [['s', 'prod.items', 'cons.items']],
   );
   assert.equal(controller.nodes.get('prod')?.preview?.viewer, 'series');
-  controller.injectValue('prod', 'burst-size', '5');
-  await controller.step();
+  await controller.injectValue('prod', 'burst-size', '5');
+  await controller.tick();
   const items = controller.observe('prod', 'items');
   assert.deepEqual([items.kind, items.count, items.latest], ['stream', 5, 4]);
   assert.deepEqual(items.recent, [0, 1, 2, 3, 4]);
 
-  controller.injectValue('prod', 'burst-size', '3');
-  await controller.step();
+  await controller.injectValue('prod', 'burst-size', '3');
+  await controller.tick();
   const more = controller.observe('prod', 'items');
   assert.equal(more.count, 8, 'counted across runs');
   assert.deepEqual(more.recent, [0, 1, 2, 3, 4, 0, 1, 2]);
 
   // Only the newest are kept; all are counted.
-  controller.injectValue('prod', 'burst-size', '500');
+  await controller.injectValue('prod', 'burst-size', '500');
   await controller.run();
   const many = controller.observe('prod', 'items');
   assert.equal(many.count, 508);
@@ -452,19 +1054,19 @@ test('a future output is pending until it resolves', async () => {
     count: 0,
     pending: false,
   });
-  await controller.step();
+  await controller.tick();
   for (let i = 0; i < 50 && controller.observe('w', 'done').count === 0; i++) await pause(10);
   const done = controller.observe('w', 'done');
   assert.deepEqual([done.latest, done.count, done.pending], [7, 1, false]);
-  assert.equal(controller.latestOutput('r', 'value'), 7);
+  assert.equal(await controller.readOutput('r', 'value'), 7);
 });
 
 test('a Value output keeps one value a tick', async () => {
   const controller = await loadController([['n', 'relay']], [['loop', 'n.out', 'n.in', true]]);
   assert.equal(controller.nodes.get('n')?.preview?.viewer, 'series');
-  controller.injectValue('n', 'in', '1');
-  controller.injectValue('n', 'add', '2');
-  for (let i = 0; i < 3; i++) await controller.step();
+  await controller.injectValue('n', 'in', '1');
+  await controller.injectValue('n', 'add', '2');
+  for (let i = 0; i < 3; i++) await controller.tick();
   const out = controller.observe('n', 'out');
   assert.equal(out.kind, 'value');
   assert.deepEqual(out.recent, [3, 5, 7]);
@@ -479,8 +1081,8 @@ test('a Value output keeps one value a tick', async () => {
 
 test('a run that never settles goes on until it is stopped', async () => {
   const controller = await loadController([['n', 'relay']], [['loop', 'n.out', 'n.in', true]]);
-  controller.injectValue('n', 'in', '0');
-  controller.injectValue('n', 'add', '1');
+  await controller.injectValue('n', 'in', '0');
+  await controller.injectValue('n', 'add', '1');
   const running = controller.run();
   await pause(600);
   assert.equal(controller.mode, 'running');
@@ -493,9 +1095,9 @@ test('a run that never settles goes on until it is stopped', async () => {
 
 test('a step is one bounded tick; what it left running stops on stop', async () => {
   const controller = await loadVideo();
-  controller.injectValue('source', 'fps', '100');
+  await controller.injectValue('source', 'fps', '100');
   const started = performance.now();
-  await controller.step();
+  await controller.tick();
   assert.ok(performance.now() - started < 2000, 'the endless stream does not hold the step');
   assert.equal(controller.mode, 'idle');
   // The stream carries on after the step...
@@ -504,7 +1106,7 @@ test('a step is one bounded tick; what it left running stops on stop', async () 
   const later = controller.observe('gray', 'frames').count;
   assert.ok(later > first, `frames keep coming: ${first} then ${later}`);
   // ...until it is stopped.
-  controller.stop();
+  await controller.stop();
   await pause(50);
   const stopped = controller.observe('gray', 'frames').count;
   await pause(200);
@@ -513,8 +1115,8 @@ test('a step is one bounded tick; what it left running stops on stop', async () 
 
 test('a run ticks no faster than its tick rate, which can change as it runs', async () => {
   const controller = await loadController([['n', 'relay']], [['loop', 'n.out', 'n.in', true]]);
-  controller.injectValue('n', 'in', '0');
-  controller.injectValue('n', 'add', '1');
+  await controller.injectValue('n', 'in', '0');
+  await controller.injectValue('n', 'add', '1');
   controller.tickRate = 5;
   const running = controller.run();
   await pause(1_000);
@@ -534,22 +1136,23 @@ test('a run ticks no faster than its tick rate, which can change as it runs', as
 
 test('only what is previewed or selected is recorded', async () => {
   const controller = await loadController([['n', 'relay']], [['loop', 'n.out', 'n.in', true]]);
-  controller.injectValue('n', 'in', '0');
-  controller.injectValue('n', 'add', '1');
+  await controller.injectValue('n', 'in', '0');
+  await controller.injectValue('n', 'add', '1');
   controller.setPreview('n', 'none');
   controller.select(null);
   assert.equal(controller.isObserved('n', 'out'), false);
-  await controller.step();
-  await controller.step();
+  await controller.tick();
+  await controller.tick();
   assert.equal(controller.observe('n', 'out').count, 0, 'nothing recorded');
   // Its latest value is still read when asked for.
-  assert.equal(controller.latestOutput('n', 'out'), 2);
+  assert.equal(await controller.readOutput('n', 'out'), 2);
 
   // Selected, the inspector shows it: it is recorded from then on.
   controller.select('n');
   assert.equal(controller.isObserved('n', 'out'), true);
-  await controller.step();
-  assert.equal(controller.observe('n', 'out').count, 1);
+  await eventually(() => controller.observe('n', 'out').count === 1);
+  await controller.tick();
+  assert.equal(controller.observe('n', 'out').count, 2);
 });
 
 /** `test:data/tensor` in host memory, counting what is left undisposed. */
@@ -603,7 +1206,7 @@ const streamOfTensors: [[string, string][], Connection[]] = [
 ];
 
 const settled = async (controller: EditorController) => {
-  for (let i = 0; i < 20; i++) await controller.step();
+  for (let i = 0; i < 20; i++) await controller.tick();
 };
 
 test('a stream of handles connects only to a stream of that resource', async () => {
@@ -652,45 +1255,41 @@ test('a stream of handles connects only to a stream of that resource', async () 
   assert.equal(controller.canBeFeedback('src', 'tensors'), false);
 });
 
-test('a preview keeps a reference to a stream of handles, one at a time', async () => {
+test('a preview shows what a view read of a stream of handles, and keeps none', async () => {
   const tensors = cpuTensors();
   const kept: unknown[] = [];
-  registerViewer({
-    id: 'tensor',
-    mount: () => ({ update() {}, dispose() {} }),
-    keep(item) {
-      const reference = (item as { clone(): unknown }).clone();
-      kept.push(reference);
-      return reference;
-    },
-  });
+  registerViewer({ id: 'tensor', mount: () => ({ update() {}, dispose() {} }) });
   const controller = await loadController(...streamOfTensors, {
     capabilities: tensors.capabilities,
+    views: {
+      tensor: {
+        keep(item) {
+          const reference = (item as { clone(): { label: string } }).clone();
+          kept.push(reference);
+          return reference;
+        },
+        read: (reference) => ({ label: (reference as { label: string }).label }),
+      },
+    },
   });
-  controller.injectValue('src', 'frames', '4');
+  await controller.injectValue('src', 'frames', '4');
   await settled(controller);
+  await eventually(() => controller.observe('src', 'tensors').count === 4);
   const view = controller.observe('src', 'tensors');
-  assert.equal(view.count, 4);
-  assert.equal(kept.length >= 4, true, 'each node previewing its stream keeps its own');
-  assert.ok(kept.includes(view.latest));
-  assert.equal((view.latest as { label: string }).label, 'kept');
+  assert.ok(kept.length >= 4, 'each node previewing its stream keeps its own');
+  assert.deepEqual(view.latest, { label: 'kept' });
   assert.deepEqual(view.recent, [view.latest], 'no history holding on to them');
-  // Only the previews' latest references are left, not what the nodes passed.
-  assert.equal(tensors.live.size, 2, 'the latest of `src` and of `inv`');
-  assert.ok(tensors.live.has(view.latest as object));
-
-  controller.dispose();
-  controllers.splice(controllers.indexOf(controller), 1);
-  assert.equal(tensors.live.size, 0, 'what was kept goes with the graph');
+  // What a view keeps is gone once read: nothing waits for a preview to let go of it.
+  await eventually(() => tensors.live.size === 0);
 });
 
-test('without a way to keep them, a preview describes a stream of handles', async () => {
+test('with no view of them, a preview describes a stream of handles', async () => {
   const tensors = cpuTensors();
   registerViewer({ id: 'tensor', mount: () => ({ update() {}, dispose() {} }) });
   const controller = await loadController(...streamOfTensors, {
     capabilities: tensors.capabilities,
   });
-  controller.injectValue('src', 'frames', '2');
+  await controller.injectValue('src', 'frames', '2');
   await settled(controller);
   const view = controller.observe('src', 'tensors');
   assert.equal(view.count, 2);
@@ -698,13 +1297,9 @@ test('without a way to keep them, a preview describes a stream of handles', asyn
   assert.equal(tensors.live.size, 0, 'it holds on to none');
 });
 
-test('a future of a handle is kept and released like a stream item', async () => {
+test('a future of a handle is shown like a stream item', async () => {
   const tensors = cpuTensors();
-  registerViewer({
-    id: 'tensor',
-    mount: () => ({ update() {}, dispose() {} }),
-    keep: (item) => (item as { clone(): unknown }).clone(),
-  });
+  registerViewer({ id: 'tensor', mount: () => ({ update() {}, dispose() {} }) });
   const controller = await loadController(
     [
       ['src', 'tensor-future-source'],

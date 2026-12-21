@@ -104,20 +104,38 @@ export class WitgraphInspector extends HTMLElement {
   #onStateChanged = () => this.render();
   /** What is shown: its {@link signature}, and what it inspects. */
   #shown: { signature: string; subject: string } | null = null;
-  /** A render put off while a field here was being edited. */
+  /** A render put off while a field here was being edited, or a button pressed. */
   #deferred = false;
+  /**
+   * Whether a pointer is pressed here: what it pressed is not swapped out before its click,
+   * as pressing a button leaves the field the button acts on.
+   */
+  #pressing = false;
 
   constructor() {
     super();
     const shadow = this.attachShadow({ mode: 'open' });
     adoptStyles(shadow, EXTRA_CSS);
-    // A render put off for a field being edited happens once it is left.
+    // A render put off for a field being edited happens once it is left, unless for a button
+    // pressed: then once the button has been clicked.
     shadow.addEventListener('focusout', () => {
-      if (!this.#deferred) return;
+      if (!this.#deferred || this.#pressing) return;
       this.#deferred = false;
       queueMicrotask(() => this.render());
     });
+    shadow.addEventListener('pointerdown', () => {
+      this.#pressing = true;
+    });
   }
+
+  /** A pointer let go, here or anywhere: a render put off for it happens after its click. */
+  #onRelease = () => {
+    if (!this.#pressing) return;
+    this.#pressing = false;
+    if (!this.#deferred) return;
+    this.#deferred = false;
+    setTimeout(() => this.render(), 0);
+  };
 
   set controller(ctrl: EditorController) {
     this.#controller?.removeEventListener('state-changed', this.#onStateChanged);
@@ -127,10 +145,14 @@ export class WitgraphInspector extends HTMLElement {
   }
 
   connectedCallback(): void {
+    window.addEventListener('pointerup', this.#onRelease, true);
+    window.addEventListener('pointercancel', this.#onRelease, true);
     this.render();
   }
 
   disconnectedCallback(): void {
+    window.removeEventListener('pointerup', this.#onRelease, true);
+    window.removeEventListener('pointercancel', this.#onRelease, true);
     this.#controller?.removeEventListener('state-changed', this.#onStateChanged);
   }
 
@@ -147,7 +169,11 @@ export class WitgraphInspector extends HTMLElement {
     const shown = { signature: signature(next), subject };
     const old = root.querySelector('.inspector-root');
     if (old && this.#shown?.signature === shown.signature) return;
-    if (old && this.#shown?.subject === subject && isEditable(root.activeElement)) {
+    if (
+      old &&
+      this.#shown?.subject === subject &&
+      (this.#pressing || isEditable(root.activeElement))
+    ) {
       this.#deferred = true;
       return;
     }
@@ -196,16 +222,28 @@ export class WitgraphInspector extends HTMLElement {
    */
   #outputText(node: string, port: string): string {
     const value = this.#controller?.latestOutput(node, port);
+    const visual = this.#controller?.nodes.get(node);
+    const output = visual?.outputs.find((p) => p.name === port);
+    // What moves to its reader has no value to read: say what it is doing instead.
+    if (output?.kind === 'stream' || output?.kind === 'future') {
+      if (visual?.phase === 'pending') return '-';
+      const running = visual?.phase === 'running';
+      const doing =
+        output.kind === 'stream'
+          ? running
+            ? 'streaming'
+            : 'stream ended'
+          : running
+            ? 'waiting'
+            : 'settled';
+      return value === undefined ? doing : `${doing}, latest: ${summarize(value)}`;
+    }
     if (value === undefined) return '-';
-    const handle = this.#controller?.nodes.get(node)?.outputs.find((p) => p.name === port)?.handle;
+    const handle = output?.handle;
     // A handle has no text: its object may describe itself.
     if (handle) return describeHandle(value, handle.resource);
     if (weight(value) > MAX_WAVE_BYTES) return `${summarize(value)} (too large to show as WAVE)`;
-    try {
-      return this.#controller?.readOutputWave(node, port) ?? '-';
-    } catch (error) {
-      return error instanceof Error ? error.message : String(error);
-    }
+    return this.#controller?.outputWave(node, port) ?? '…';
   }
 
   #el(tag: string, cls: string, text?: string): HTMLElement {
@@ -373,9 +411,7 @@ export class WitgraphInspector extends HTMLElement {
 
         row.appendChild(
           this.#iconButton(History, `Restore ${snap.name}`, '', () => {
-            try {
-              this.#controller?.restoreNamedSnapshot(snap.name);
-            } catch {}
+            void this.#controller?.restoreNamedSnapshot(snap.name).catch(() => {});
           }),
         );
         const delBtn = this.#iconButton(Trash2, `Delete ${snap.name}`, 'danger', () =>
@@ -545,7 +581,11 @@ export class WitgraphInspector extends HTMLElement {
     if (bp && bp.node === node.id) {
       const section = this.#el('div', 'bp-bg rounded-md p-3');
       section.appendChild(
-        this.#el('div', 'font-semibold text-wg-warning mb-2 text-sm', '⏸ Paused - Inputs'),
+        this.#el(
+          'div',
+          'font-semibold text-wg-warning mb-2 text-sm',
+          '⏸ Paused before this node runs - Inputs',
+        ),
       );
       for (const [key, val] of Object.entries(bp.inputs)) {
         const entry = this.#el('div', 'flex items-center gap-2 font-mono text-xs py-0.5');
@@ -923,10 +963,10 @@ export class WitgraphInspector extends HTMLElement {
     (clearBtn as HTMLElement).title = 'Clear';
     form.append(input, injectBtn, clearBtn);
 
-    injectBtn.addEventListener('click', () => {
+    injectBtn.addEventListener('click', async () => {
       form.parentElement?.querySelector('.inject-error')?.remove();
       try {
-        this.#controller!.injectValue(node.id, port.name, input.value);
+        await this.#controller!.injectValue(node.id, port.name, input.value);
       } catch (err: unknown) {
         const errEl = this.#el(
           'div',
@@ -938,9 +978,7 @@ export class WitgraphInspector extends HTMLElement {
     });
 
     clearBtn.addEventListener('click', () => {
-      try {
-        this.#controller!.clearInput(node.id, port.name);
-      } catch {}
+      void this.#controller!.clearInput(node.id, port.name).catch(() => {});
     });
 
     wrap.appendChild(form);
